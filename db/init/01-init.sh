@@ -29,6 +29,24 @@ REVOKE ALL ON SCHEMA public FROM PUBLIC;
 ALTER DATABASE :"db" SET temp_file_limit = '16MB';
 ALTER DATABASE :"db" SET idle_in_transaction_session_timeout = '5s';
 
+-- Large objects live outside any schema, so the per-sandbox storage quota cannot see them;
+-- advisory locks are shared by the whole database, so one sandbox could block another or
+-- the control plane. Nobody needs them: revoke every overload from PUBLIC (the app uses
+-- none of them either, so nothing is granted back).
+DO $$
+DECLARE
+    fn regprocedure;
+BEGIN
+    FOR fn IN
+        SELECT p.oid::regprocedure FROM pg_proc p
+        WHERE p.pronamespace = 'pg_catalog'::regnamespace
+          AND p.proname ~ '^(lo_|lo(read|write)$|pg_advisory|pg_try_advisory)'
+    LOOP
+        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', fn);
+    END LOOP;
+END
+$$;
+
 -- Application metadata, owned by the control-plane role.
 CREATE SCHEMA app AUTHORIZATION sandbox_admin;
 SET ROLE sandbox_admin;

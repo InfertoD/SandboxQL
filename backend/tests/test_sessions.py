@@ -273,6 +273,27 @@ async def test_session_cannot_create_in_public_or_temp(
         conn.execute("CREATE TEMP TABLE x (id int)")
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT lo_from_bytea(0, 'x')",  # large objects live outside the schema quota
+        "SELECT lo_create(0)",
+        "SELECT lo_creat(-1)",
+        "SELECT pg_advisory_lock(1)",  # advisory locks are shared by the whole database
+        "SELECT pg_advisory_xact_lock(1)",
+        "SELECT pg_try_advisory_lock(1)",
+        "SELECT pg_advisory_lock_shared(1, 2)",
+    ],
+)
+async def test_session_cannot_use_large_objects_or_advisory_locks(
+    pool: AdminPool, settings: Settings, connect_as_session: ConnectAs, query: str
+) -> None:
+    session = await sessions.create_session(pool, settings)
+
+    with pytest.raises(errors.InsufficientPrivilege):
+        connect_as_session(session.id).execute(query)
+
+
 # ---------------------------------------------------------------- get / touch
 
 
