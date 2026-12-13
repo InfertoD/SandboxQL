@@ -40,7 +40,7 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 ## 3. Current Development Status
 
 - **State:** under development. Phase 0 is complete and verified; Phase 1 is next.
-- **Branch:** `feature/project-scaffolding`, to be merged into `main`.
+- **Branch:** `main`. `feature/project-scaffolding` was merged with `--no-ff` and re-verified on `main`. Nothing pushed to `origin` yet.
 - **Last completed task:** Phase 0.
 - **Stability:** stable. Verification results:
   - `pytest`: 20 passed;
@@ -50,7 +50,7 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 
 ## 4. Current Task
 
-**Phase 0: scaffolding.** Implementation and verification are done. Remaining: merge into `main`.
+No active task. **Waiting for the next task:** Phase 1, session lifecycle (see §6).
 
 ## 5. Known Issues & Limitations
 
