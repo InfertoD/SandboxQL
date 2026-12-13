@@ -1,10 +1,14 @@
 """HTTP routes. Kept thin: each route delegates to a module that does the work."""
 
+import logging
+from collections.abc import Mapping
 from typing import Annotated, Any, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
 
 from app import sessions
 from app.config import Settings
@@ -12,7 +16,11 @@ from app.db import AdminPool
 from app.models import ApiError, HealthResponse, SchemaTree, SessionInfo
 from app.sessions import Session, SessionLimitReached, SessionNotFound
 
-router = APIRouter(prefix="/api")
+logger = logging.getLogger(__name__)
+
+# Every route documents 422 as ApiError (not FastAPI's default HTTPValidationError), since
+# register_error_handlers() reshapes validation errors.
+router = APIRouter(prefix="/api", responses={422: {"model": ApiError}})
 
 
 def get_pool(request: Request) -> AdminPool:
@@ -63,9 +71,26 @@ async def reset_session(session_id: UUID, pool: Pool, settings: AppSettings) -> 
     return SchemaTree(tables=[])  # a reset sandbox is always empty
 
 
+HTTP_ERROR_CODES = {
+    400: "bad_request",
+    404: "not_found",
+    405: "method_not_allowed",
+    413: "payload_too_large",
+    429: "rate_limited",
+}
+
+
 def register_error_handlers(app: FastAPI) -> None:
-    def error(status: int, code: str, message: str) -> JSONResponse:
-        return JSONResponse(ApiError(code=code, message=message).model_dump(), status_code=status)
+    """Every HTTP-layer error uses the ApiError shape (SPEC.md §5.1)."""
+
+    def error(
+        status: int, code: str, message: str, headers: Mapping[str, str] | None = None
+    ) -> JSONResponse:
+        return JSONResponse(
+            ApiError(code=code, message=message).model_dump(),
+            status_code=status,
+            headers=headers,
+        )
 
     @app.exception_handler(SessionNotFound)
     async def session_not_found(_: Request, __: Exception) -> JSONResponse:
@@ -74,3 +99,19 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(SessionLimitReached)
     async def capacity_reached(_: Request, __: Exception) -> JSONResponse:
         return error(503, "capacity_reached", "Too many active sandboxes. Try again later.")
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_: Request, __: Exception) -> JSONResponse:
+        # The raw validation details are not returned: they echo the submitted input.
+        return error(422, "invalid_request", "The request is malformed or has invalid values.")
+
+    @app.exception_handler(HTTPException)
+    async def http_error(_: Request, exc: Exception) -> JSONResponse:
+        exc = cast(HTTPException, exc)
+        code = HTTP_ERROR_CODES.get(exc.status_code, f"http_{exc.status_code}")
+        return error(exc.status_code, code, str(exc.detail), exc.headers)
+
+    @app.exception_handler(Exception)
+    async def internal_error(request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("unhandled error on %s %s", request.method, request.url.path)
+        return error(500, "internal_error", "Internal server error.")
