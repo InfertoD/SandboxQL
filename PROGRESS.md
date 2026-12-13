@@ -36,21 +36,41 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
   - `docker-compose.yml` with services `db`, `backend` (reload) and `frontend` (Vite), plus a `test` profile with `db-test` (tmpfs, throwaway) and `backend-test`.
   - `Makefile` with targets `up`, `down`, `test`, `lint`, `front-check`, `check` and `test-down`.
   - Tests: 20 backend tests, all passing. They cover config parsing and validation, the DB hardening (checked against the real database), and the health and OpenAPI endpoints.
+- **Phase 1: session lifecycle** (`PLAN.md` P1)
+  - `backend/app/sessions.py`:
+    - `create_session`, in one transaction: an advisory lock, the active-session cap check, `CREATE ROLE sb_<hex> LOGIN … CONNECTION LIMIT 2 IN ROLE sandbox_users`, `ALTER ROLE` settings (`search_path`, `statement_timeout`, `lock_timeout`), `CREATE SCHEMA … AUTHORIZATION` and the session row;
+    - `get_session` (active only), `touch_session` (sliding TTL with `LEAST(now() + idle, created_at + max)`) and `reset_session` (drop and recreate the schema);
+    - `drop_session`: `ALTER ROLE … NOLOGIN`, then `pg_terminate_backend(pid, 2000)`, then drop the schema, `DROP OWNED`, `DROP ROLE` and the row;
+    - `reap_once`: drops expired sessions plus orphans (a `sandbox_<hex>` schema or `sb_<hex>` role without a session row);
+    - `run_reaper`: a background loop, started and cancelled in the lifespan.
+  - `db.role_password()`: `HMAC-SHA256(SERVER_SECRET, session_id.bytes)`.
+  - `config.py`: session and limit settings with the SPEC §7 defaults. Every field maps to its upper-cased environment variable.
+  - API:
+    - `POST /api/sessions` returns 201, or 503 `capacity_reached`;
+    - `GET` and `DELETE /api/sessions/{id}` (204), and `POST /api/sessions/{id}/reset`, which returns an empty `SchemaTree`;
+    - unknown or expired sessions return 404 `session_not_found`; a malformed ID returns 422.
+  - `models.py` has the full `SchemaTree` family from SPEC §5.2 (`TableInfo`, `ColumnInfo`, `ConstraintInfo`, `IndexInfo`), ready for Phase 4.
+  - Tests: 60 in total, all passing, and stable over repeated runs. They cover:
+    - provisioning (role attributes, membership, schema owner, settings seen from the session role);
+    - login with the derived password, and rejection of a wrong one;
+    - **cross-session isolation**: no reading or writing of another schema, no access to `app`, no `CREATE` in `public` or `TEMP`;
+    - the cap, expiry, sliding TTL and its cap, reset, drop (including killing live connections), the reaper, the orphan sweep, the background reaper wiring, and the HTTP contract.
 
 ## 3. Current Development Status
 
-- **State:** under development. Phase 0 is complete and verified; Phase 1 is next.
-- **Branch:** `main`. `feature/project-scaffolding` was merged with `--no-ff` and re-verified on `main`. Nothing pushed to `origin` yet.
-- **Last completed task:** Phase 0.
+- **State:** under development. Phases 0 and 1 are complete and verified; Phase 2 is next.
+- **Branch:** `feature/session-lifecycle`, to be merged into `main`. Nothing pushed to `origin` yet.
+- **Last completed task:** Phase 1, session lifecycle.
 - **Stability:** stable. Verification results:
-  - `pytest`: 20 passed;
+  - `pytest`: 60 passed (three consecutive runs), with no leftover roles, schemas or rows;
   - `ruff check`, `ruff format --check` and `mypy --strict`: clean;
   - `tsc --noEmit` and `vite build`: pass;
-  - `docker compose up`: `/api/health` returns 200, both directly and through the Vite proxy.
+  - `docker compose up`: `/api/health` returns 200, both directly and through the Vite proxy;
+  - a manual `curl` run of create, get, reset, delete, get (404) and a bad ID (422) on the dev stack behaves as specified.
 
 ## 4. Current Task
 
-No active task. **Waiting for the next task:** Phase 1, session lifecycle (see §6).
+**Phase 1: session lifecycle.** Implementation and verification are done. Remaining: merge into `main`.
 
 ## 5. Known Issues & Limitations
 
@@ -62,17 +82,20 @@ No active task. **Waiting for the next task:** Phase 1, session lifecycle (see �
 - **Starlette deprecation warning.** Starlette warns that `httpx` with `TestClient` is deprecated in favour of `httpx2`. That package is not approved (`SPEC.md` §9), so we keep `httpx`. Ask the user before switching.
 - **`db-test` keeps running after `docker compose run`.** Stop it with `make test-down` or `docker compose --profile test down`. Its data is in tmpfs, so a restart gives a fresh database.
 - **Init script runs only on an empty data directory.** If `db/init/01-init.sh` changes, reset the dev database with `docker compose down -v`, which deletes the dev data.
+- **Concurrent drops of the same sandbox can race.** This happens if the reaper and `DELETE /api/sessions/{id}` hit the same sandbox at the same moment. The loser can fail on `DROP OWNED BY` for a role that no longer exists: the reaper logs it, while the API would return a 500. It's rare and nothing leaks, since the next reaper tick cleans up. Fix it in Phase 5 hardening, for example with a per-session advisory lock in `_drop_sandbox`.
+- **The API does not touch sessions yet.** `GET /api/sessions/{id}` deliberately does not extend the TTL; `/execute` will touch the session in Phase 2.
 - `.mcp.json` is the user's local file. It is untracked and untouched; the user has not said whether to ignore it.
 - Design limitations to be documented in the README are listed in `SPEC.md` §10.
 
 ## 6. Next Steps
 
-1. **Phase 1: session lifecycle** (`PLAN.md` P1), on branch `feature/session-lifecycle`:
-   - `sessions.py` with create, get, touch, reset and drop;
-   - the reaper and orphan sweep, run from the lifespan;
-   - the routes `POST/GET/DELETE /api/sessions` and `POST /api/sessions/{id}/reset`;
-   - `ApiError` handlers for 404 and 503.
-2. Phases 2 → 5 (execution, diagnostics, introspection, hardening), then 6 → 9 (frontend, CI, deployment).
+1. **Phase 2: validation and execution engine** (`PLAN.md` P2), on branch `feature/execution-engine`:
+   - `offsets.py`: UTF-8 byte offsets ↔ UTF-16 offsets;
+   - `validation.py`: `pglast` split, statement allowlist and function denylist;
+   - `executor.py`: one transaction per run, row cap, cell serialization, backstop timeout with `pg_cancel_backend`, and the quota check before `COMMIT`;
+   - `POST /api/sessions/{id}/execute`, which touches the session.
+   Write the tests first: multi-statement runs, rollback on failure, the row cap, `%` in literals, `;` inside strings and `$$`, and unicode ranges.
+2. Phases 3 → 5 (diagnostics, introspection, hardening), then 6 → 9 (frontend, CI, deployment).
 
 ## 7. Important Technical Decisions
 
@@ -88,6 +111,15 @@ No active task. **Waiting for the next task:** Phase 1, session lifecycle (see �
   - runner connections are short-lived and never pooled.
 - **Introspection** reads `pg_catalog` directly, not `information_schema`.
 - **Type safety:** TypeScript types are generated from FastAPI's OpenAPI schema with `openapi-typescript` and never written by hand.
+- **Sessions in code:**
+  - the `Session` dataclass is loaded with psycopg's `class_row`;
+  - all identifiers are built with `psycopg.sql.Identifier`, and utility statements (`CREATE ROLE`, `ALTER ROLE`) take values through `sql.Literal`, since they can't use bind parameters;
+  - creation is serialized with `pg_advisory_xact_lock(CREATE_LOCK_KEY)` so the cap can't be raced;
+  - `_drop_sandbox` works on partial leftovers and checks the hex ID against `[0-9a-f]{32}`.
+- **Test fixtures** (`tests/conftest.py`):
+  - `clean_sandboxes` drops every sandbox before and after each test, using its own SQL rather than app code;
+  - `connect_as_session` logs in exactly as user SQL will;
+  - `make_client(**overrides)` builds an app with modified settings. Overrides go through `model_copy`, which skips validation, so pass a `SecretStr` for secrets.
 - **Testing:** tests run against a real PostgreSQL 16 in a separate `db-test` container on tmpfs, never against the dev database. The test DB uses the same init script as dev. Tests write the test first, then the code.
 - **Config:** a frozen Pydantic `Settings.from_env()`; `pydantic-settings` is not used. The admin pool runs in autocommit mode; multi-step operations use `conn.transaction()`.
 - **Python environment:** the venv lives in `/opt/venv` inside the image, so bind-mounting `./backend` does not hide it.

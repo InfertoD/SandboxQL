@@ -59,3 +59,31 @@ def test_admin_conninfo_targets_the_admin_role() -> None:
     assert "user=sandbox_admin" in conninfo
     assert "host=db.example" in conninfo
     assert "dbname=sandbox" in conninfo
+
+
+def test_session_and_limit_defaults_match_the_spec() -> None:
+    settings = Settings.from_env(VALID_ENV)
+
+    assert settings.session_idle_ttl_seconds == 30 * 60
+    assert settings.session_max_lifetime_seconds == 4 * 60 * 60
+    assert settings.max_active_sessions == 300
+    assert settings.reaper_interval_seconds == 60
+    assert settings.statement_timeout_ms == 2000
+    assert settings.lock_timeout_ms == 1000
+    assert settings.role_connection_limit == 2
+
+
+def test_session_settings_can_be_overridden_from_env() -> None:
+    env = {**VALID_ENV, "SESSION_IDLE_TTL_SECONDS": "60", "MAX_ACTIVE_SESSIONS": "5"}
+
+    settings = Settings.from_env(env)
+
+    assert settings.session_idle_ttl_seconds == 60
+    assert settings.max_active_sessions == 5
+
+
+def test_idle_ttl_cannot_exceed_max_lifetime() -> None:
+    env = {**VALID_ENV, "SESSION_IDLE_TTL_SECONDS": "7200", "SESSION_MAX_LIFETIME_SECONDS": "3600"}
+
+    with pytest.raises(ValueError):
+        Settings.from_env(env)
