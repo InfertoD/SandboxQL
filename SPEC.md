@@ -308,23 +308,17 @@ Rate-limit state lives in memory, so the demo runs as **one** uvicorn worker. Cl
 
 ## 9. Approved dependencies
 
-**Backend (runtime):** `fastapi`, `pydantic` (v2), `psycopg` (v3, binary), `pglast`
+**Backend (runtime):** `fastapi`, `pydantic` (v2), `psycopg` (v3, binary) with `psycopg-pool` (as `psycopg[pool]`), `pglast` (6.x, the PostgreSQL 16 parser), `uvicorn`
 
-**Backend (dev):** `pytest`, `ruff`, `mypy`, `uv` (the tool). Async tests use the `anyio` pytest plugin, which comes with FastAPI.
+**Backend (dev):** `pytest`, `httpx` (needed by FastAPI's `TestClient`), `ruff`, `mypy`, `uv` (the tool). Async tests use the `anyio` pytest plugin, which comes with FastAPI.
 
 **Frontend (runtime):** `react`, `react-dom`, `@uiw/react-codemirror`, `@codemirror/lang-sql`, `@xyflow/react` (React Flow, for the ER diagram). Decorations use `@codemirror/view` and `@codemirror/state`, which are part of the CodeMirror install.
 
-**Frontend (dev):** `typescript`, `vite`, `@vitejs/plugin-react`, `tailwindcss` with `@tailwindcss/vite`, `openapi-typescript`
+**Frontend (dev):** `typescript`, `vite`, `@vitejs/plugin-react`, `tailwindcss` with `@tailwindcss/vite`, `@types/react` and `@types/react-dom` (type definitions for React), `openapi-typescript`
 
 **Infrastructure:** Docker, Docker Compose, PostgreSQL 16 image, GitHub Actions, `make`
 
-**Required by the stack but not yet explicitly approved:**
-
-| Package | Why it is needed | Alternative if rejected |
-|---|---|---|
-| `uvicorn` | FastAPI needs an ASGI server to run | Another ASGI server (also a new dependency) |
-| `psycopg-pool` | The admin connection pool. Ships as `psycopg[pool]` from the psycopg project. | One admin connection guarded by a lock (works, but runs serialize) |
-| `httpx` | FastAPI's `TestClient` needs it for API tests | Test only the service layer and skip HTTP-level tests |
+`uvicorn`, `psycopg-pool` and `httpx` were approved by the user on 2026-12-13.
 
 **Explicitly not used:** an ORM, `pydantic-settings` (config is read from `os.environ` into a frozen Pydantic model), `slowapi` (a rate limiter of about 40 lines is written by hand), Redux/Zustand/TanStack Query, `axios`, Celery/Redis, ESLint/Prettier/Vitest (unless approved later).
 
