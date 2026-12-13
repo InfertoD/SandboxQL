@@ -59,7 +59,7 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 ## 3. Current Development Status
 
 - **State:** under development. Phases 0 and 1 are complete and verified; Phase 2 is next.
-- **Branch:** `feature/session-lifecycle`, to be merged into `main`. Nothing pushed to `origin` yet.
+- **Branch:** `main`. `feature/session-lifecycle` was merged with `--no-ff` and re-verified on `main`. Nothing pushed to `origin` yet.
 - **Last completed task:** Phase 1, session lifecycle.
 - **Stability:** stable. Verification results:
   - `pytest`: 60 passed (three consecutive runs), with no leftover roles, schemas or rows;
@@ -70,7 +70,7 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 
 ## 4. Current Task
 
-**Phase 1: session lifecycle.** Implementation and verification are done. Remaining: merge into `main`.
+No active task. **Waiting for the next task:** Phase 2, the validation and execution engine (see §6).
 
 ## 5. Known Issues & Limitations
 
