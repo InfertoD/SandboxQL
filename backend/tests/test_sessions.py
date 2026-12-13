@@ -1,5 +1,7 @@
 """Session lifecycle: provisioning, isolation, expiry, reset, drop and the reaper (PLAN.md P1)."""
 
+import asyncio
+import contextlib
 from collections.abc import Callable
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -160,6 +162,58 @@ async def test_create_fails_when_active_session_cap_is_reached(
 
     expire(admin_conn, first.id)  # expired sessions no longer count
     await sessions.create_session(pool, capped)
+
+
+async def test_concurrent_creates_never_exceed_the_cap(
+    pool: AdminPool, settings: Settings, admin_conn: psycopg.Connection
+) -> None:
+    capped = settings.model_copy(update={"max_active_sessions": 3})
+
+    results = await asyncio.gather(
+        *(sessions.create_session(pool, capped) for _ in range(6)), return_exceptions=True
+    )
+
+    created = [r for r in results if isinstance(r, sessions.Session)]
+    refused = [r for r in results if isinstance(r, SessionLimitReached)]
+    assert (len(created), len(refused)) == (3, 3)
+    assert admin_conn.execute("SELECT count(*) FROM app.sandbox_sessions").fetchone() == (3,)
+
+
+async def test_a_sandbox_holding_advisory_locks_does_not_block_creation(
+    pool: AdminPool, settings: Settings, connect_as_session: ConnectAs
+) -> None:
+    session = await sessions.create_session(pool, settings)
+    conn = connect_as_session(session.id)
+    # The key the creation lock used to be, plus an arbitrary one. Since the init script
+    # revokes the advisory lock functions, taking them may also fail outright: either way,
+    # a sandbox must not be able to stall session creation.
+    for key in (0x5A4D_B0C5, 1):
+        with contextlib.suppress(errors.InsufficientPrivilege):
+            conn.execute("SELECT pg_advisory_lock(%s)", (key,))
+
+    await asyncio.wait_for(sessions.create_session(pool, settings), timeout=5)
+
+
+async def test_a_sandbox_cannot_lock_the_sessions_table(
+    pool: AdminPool, settings: Settings, connect_as_session: ConnectAs
+) -> None:
+    session = await sessions.create_session(pool, settings)
+    conn = connect_as_session(session.id)
+
+    with pytest.raises(errors.InsufficientPrivilege), conn.transaction():
+        conn.execute("LOCK TABLE app.sandbox_sessions IN SHARE ROW EXCLUSIVE MODE")
+
+
+async def test_admin_pool_connections_have_timeouts(pool: AdminPool) -> None:
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT name, setting FROM pg_settings "
+            "WHERE name IN ('statement_timeout', 'lock_timeout')"
+        )
+        timeouts: dict[str, str] = dict(await cur.fetchall())
+
+    assert int(timeouts["lock_timeout"]) > 0
+    assert int(timeouts["statement_timeout"]) > 0
 
 
 async def test_failed_create_leaves_nothing_behind(

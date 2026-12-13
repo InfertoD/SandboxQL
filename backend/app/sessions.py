@@ -23,8 +23,6 @@ from app.db import AdminPool, role_password
 
 logger = logging.getLogger(__name__)
 
-# Serializes session creation so the active-session cap cannot be exceeded by a race.
-CREATE_LOCK_KEY = 0x5A4D_B0C5
 HEX_ID = re.compile(r"[0-9a-f]{32}")
 
 
@@ -61,7 +59,10 @@ async def create_session(pool: AdminPool, settings: Settings) -> Session:
     schema = sql.Identifier(schema_name(session_id))
 
     async with pool.connection() as conn, conn.transaction():
-        await conn.execute("SELECT pg_advisory_xact_lock(%s)", (CREATE_LOCK_KEY,))
+        # Serializes creation so the cap cannot be raced. A table lock rather than an advisory
+        # lock: advisory locks are database-wide, so a sandbox could hold the key and stall
+        # creation, while sandbox roles have no privilege to lock this table.
+        await conn.execute("LOCK TABLE app.sandbox_sessions IN SHARE ROW EXCLUSIVE MODE")
         cur = await conn.execute(
             "SELECT count(*) FROM app.sandbox_sessions WHERE expires_at > now()"
         )
