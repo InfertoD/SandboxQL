@@ -74,3 +74,18 @@ def test_sandbox_users_have_no_access_to_app_schema(admin_conn: psycopg.Connecti
     assert (
         scalar(admin_conn, "SELECT has_schema_privilege('sandbox_users', 'app', 'USAGE')") is False
     )
+
+
+def test_public_cannot_execute_large_object_or_advisory_lock_functions(
+    admin_conn: psycopg.Connection,
+) -> None:
+    executable = admin_conn.execute(
+        """
+        SELECT p.oid::regprocedure::text FROM pg_proc p
+        WHERE p.pronamespace = 'pg_catalog'::regnamespace
+          AND p.proname ~ '^(lo_|lo(read|write)$|pg_advisory|pg_try_advisory)'
+          AND has_function_privilege('sandbox_users', p.oid, 'EXECUTE')
+        """
+    ).fetchall()
+
+    assert executable == []

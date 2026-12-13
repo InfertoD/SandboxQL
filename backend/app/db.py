@@ -6,6 +6,7 @@ User SQL runs on short-lived connections that log in as the session's own role.
 
 import hashlib
 import hmac
+import re
 from uuid import UUID
 
 from psycopg import AsyncConnection
@@ -16,6 +17,14 @@ from app.config import Settings
 
 type AdminPool = AsyncConnectionPool[AsyncConnection[TupleRow]]
 
+SCHEMA_NAME = re.compile(r"sandbox_[0-9a-f]{32}")
+
+# Control-plane statements are short; these stop an admin connection from waiting forever on
+# a lock or a stuck statement. The statement timeout leaves room for pg_terminate_backend's
+# 2 s wait in drop_session.
+ADMIN_LOCK_TIMEOUT_MS = 5000
+ADMIN_STATEMENT_TIMEOUT_MS = 30000
+
 
 def create_admin_pool(settings: Settings) -> AdminPool:
     """Create (but do not open) the admin pool. Connections are in autocommit mode:
@@ -24,7 +33,13 @@ def create_admin_pool(settings: Settings) -> AdminPool:
         settings.admin_conninfo(),
         min_size=1,
         max_size=10,
-        kwargs={"autocommit": True},
+        kwargs={
+            "autocommit": True,
+            "options": (
+                f"-c lock_timeout={ADMIN_LOCK_TIMEOUT_MS} "
+                f"-c statement_timeout={ADMIN_STATEMENT_TIMEOUT_MS}"
+            ),
+        },
         open=False,
         name="admin",
     )
@@ -34,3 +49,41 @@ def role_password(settings: Settings, session_id: UUID) -> str:
     """Password of a session's role, derived on demand so it never has to be stored."""
     key = settings.server_secret.get_secret_value().encode()
     return hmac.new(key, session_id.bytes, hashlib.sha256).hexdigest()
+
+
+def role_name(session_id: UUID) -> str:
+    return f"sb_{session_id.hex}"
+
+
+def schema_name(session_id: UUID) -> str:
+    return f"sandbox_{session_id.hex}"
+
+
+def runner_options(settings: Settings, session_id: UUID) -> str:
+    """Startup options pinning the runner's limits and search path.
+
+    Startup options take precedence over `ALTER ROLE ... SET` defaults, so a sandbox that
+    changes its own role settings cannot loosen its limits for later runs. The value is built
+    only from validated integers and a regex-checked schema name, so it needs no escaping.
+    """
+    schema = schema_name(session_id)
+    if not SCHEMA_NAME.fullmatch(schema):
+        raise ValueError(f"invalid sandbox schema name: {schema!r}")
+    timeouts = {
+        "statement_timeout": settings.statement_timeout_ms,
+        "lock_timeout": settings.lock_timeout_ms,
+        "idle_in_transaction_session_timeout": settings.idle_in_transaction_timeout_ms,
+    }
+    options = [f"-c {name}={int(value)}" for name, value in timeouts.items()]
+    options.append(f"-c search_path={schema}")
+    return " ".join(options)
+
+
+async def connect_runner(settings: Settings, session_id: UUID) -> AsyncConnection[TupleRow]:
+    """Open a short-lived connection that runs user SQL, logged in as the session's own role
+    (never the admin role). Not in autocommit mode: one run is one transaction."""
+    return await AsyncConnection.connect(
+        settings.conninfo(role_name(session_id), role_password(settings, session_id)),
+        autocommit=False,
+        options=runner_options(settings, session_id),
+    )

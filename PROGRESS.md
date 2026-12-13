@@ -1,6 +1,6 @@
 # SandboxQL — Progress
 
-_Last updated: 2026-12-13_
+_Last updated: 2026-12-14_
 
 ## 1. Project Overview
 
@@ -55,14 +55,21 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
     - login with the derived password, and rejection of a wrong one;
     - **cross-session isolation**: no reading or writing of another schema, no access to `app`, no `CREATE` in `public` or `TEMP`;
     - the cap, expiry, sliding TTL and its cap, reset, drop (including killing live connections), the reaper, the orphan sweep, the background reaper wiring, and the HTTP contract.
+- **Review fixes for Phases 0–1** (branch `fix/review-findings`, merged into `main`)
+  - All HTTP-layer errors use `ApiError {code, message}`: 422 `invalid_request` (raw input is not echoed), 404 `not_found`, 405 `method_not_allowed` (keeps the `Allow` header), any other `HTTPException` keeps its status, and unhandled exceptions return 500 `internal_error` (logged with `logger.exception`, no details leaked). OpenAPI documents 422 as `ApiError` on every route.
+  - `db.connect_runner(settings, session_id)`: the runner connection factory for Phase 2. It logs in as `sb_<hex>`, `autocommit=False`, with startup options `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout` (new setting `idle_in_transaction_timeout_ms`, env `IDLE_IN_TRANSACTION_TIMEOUT_MS`, default 5000) and `search_path`. `role_name`/`schema_name` now live in `db.py`.
+  - `reset_session` also runs `ALTER ROLE … RESET ALL` and `ALTER ROLE … IN DATABASE … RESET ALL`, then re-applies the role defaults (`_apply_role_settings`, shared with `create_session`).
+  - Session creation is serialized with `LOCK TABLE app.sandbox_sessions IN SHARE ROW EXCLUSIVE MODE` instead of an advisory lock. Admin pool connections get `lock_timeout=5000` and `statement_timeout=30000`.
+  - The init script revokes `EXECUTE` from `PUBLIC` on every overload of `lo_*`, `loread`, `lowrite`, `pg_advisory*` and `pg_try_advisory*`.
+  - Tests: 80 in total, all passing.
 
 ## 3. Current Development Status
 
-- **State:** under development. Phases 0 and 1 are complete and verified; Phase 2 is next.
-- **Branch:** `main`. `feature/session-lifecycle` was merged with `--no-ff` and re-verified on `main`. Nothing pushed to `origin` yet.
-- **Last completed task:** Phase 1, session lifecycle.
+- **State:** under development. Phases 0 and 1 and the review fixes are complete and verified; Phase 2 is next.
+- **Branch:** `main`. `fix/review-findings` was merged with `--no-ff` and re-verified on `main`. Nothing pushed to `origin` yet.
+- **Last completed task:** fixes for the Phase 0–1 code review.
 - **Stability:** stable. Verification results:
-  - `pytest`: 60 passed (three consecutive runs), with no leftover roles, schemas or rows;
+  - `pytest`: 80 passed (consecutive runs), with no leftover roles, schemas or rows;
   - `ruff check`, `ruff format --check` and `mypy --strict`: clean;
   - `tsc --noEmit` and `vite build`: pass;
   - `docker compose up`: `/api/health` returns 200, both directly and through the Vite proxy;
@@ -82,7 +89,9 @@ No active task. **Waiting for the next task:** Phase 2, the validation and execu
 - **Starlette deprecation warning.** Starlette warns that `httpx` with `TestClient` is deprecated in favour of `httpx2`. That package is not approved (`SPEC.md` §9), so we keep `httpx`. Ask the user before switching.
 - **`db-test` keeps running after `docker compose run`.** Stop it with `make test-down` or `docker compose --profile test down`. Its data is in tmpfs, so a restart gives a fresh database.
 - **Init script runs only on an empty data directory.** If `db/init/01-init.sh` changes, reset the dev database with `docker compose down -v`, which deletes the dev data.
-- **Concurrent drops of the same sandbox can race.** This happens if the reaper and `DELETE /api/sessions/{id}` hit the same sandbox at the same moment. The loser can fail on `DROP OWNED BY` for a role that no longer exists: the reaper logs it, while the API would return a 500. It's rare and nothing leaks, since the next reaper tick cleans up. Fix it in Phase 5 hardening, for example with a per-session advisory lock in `_drop_sandbox`.
+- **The dev database still has the old init.** The 2026-12-14 init change (revoking the large-object and advisory-lock functions) has not been applied to the existing dev volume. The user needs to run `docker compose down -v` (deletes dev data) to pick it up. `db-test` is on tmpfs, so `docker compose --profile test down` is enough there.
+- **A session role can still change its own password** (`ALTER ROLE CURRENT_USER PASSWORD 'x'`), which would lock that session out of its own role. PostgreSQL gives a non-superuser setup no way to forbid it. The Phase 2 validator covers it: `AlterRoleStmt` is not on the allowlist. Other self-set role settings (e.g. `work_mem`) also persist until the next reset; runner startup options pin only the four limits.
+- **Concurrent drops of the same sandbox can race.** This happens if the reaper and `DELETE /api/sessions/{id}` hit the same sandbox at the same moment. The loser can fail on `DROP OWNED BY` for a role that no longer exists: the reaper logs it, while the API would return a 500. It's rare and nothing leaks, since the next reaper tick cleans up. Fix it in Phase 5 hardening, for example by locking the session row (`SELECT … FOR UPDATE`) in `_drop_sandbox`. Not with an advisory lock: the advisory lock functions are revoked from `PUBLIC`, including `sandbox_admin`.
 - **The API does not touch sessions yet.** `GET /api/sessions/{id}` deliberately does not extend the TTL; `/execute` will touch the session in Phase 2.
 - `.mcp.json` is the user's local file. It is untracked and untouched; the user has not said whether to ignore it.
 - Design limitations to be documented in the README are listed in `SPEC.md` §10.
@@ -92,7 +101,7 @@ No active task. **Waiting for the next task:** Phase 2, the validation and execu
 1. **Phase 2: validation and execution engine** (`PLAN.md` P2), on branch `feature/execution-engine`:
    - `offsets.py`: UTF-8 byte offsets ↔ UTF-16 offsets;
    - `validation.py`: `pglast` split, statement allowlist and function denylist;
-   - `executor.py`: one transaction per run, row cap, cell serialization, backstop timeout with `pg_cancel_backend`, and the quota check before `COMMIT`;
+   - `executor.py`: open the runner with `db.connect_runner` (never the admin pool); one transaction per run, row cap, cell serialization, backstop timeout with `pg_cancel_backend`, and the quota check before `COMMIT`;
    - `POST /api/sessions/{id}/execute`, which touches the session.
    Write the tests first: multi-statement runs, rollback on failure, the row cap, `%` in literals, `;` inside strings and `$$`, and unicode ranges.
 2. Phases 3 → 5 (diagnostics, introspection, hardening), then 6 → 9 (frontend, CI, deployment).
@@ -109,12 +118,16 @@ No active task. **Waiting for the next task:** Phase 2, the validation and execu
   - role-level `statement_timeout`, plus an `asyncio` backstop that calls `pg_cancel_backend`;
   - a storage and table-count quota checked before `COMMIT`;
   - runner connections are short-lived and never pooled.
+- **HTTP errors:** every HTTP-layer error, including FastAPI validation errors, routing errors and unhandled exceptions, returns `ApiError {code, message}`; OpenAPI documents 422 as `ApiError`. SQL errors are not HTTP errors (SPEC §5.1).
+- **Runner connections pin their limits through startup options** (`db.connect_runner`). Startup options override `ALTER ROLE … SET` defaults, so a sandbox that changes its own role settings cannot loosen later runs. The role-level settings remain as defaults for direct logins, and reset restores them.
+- **Large objects and advisory locks are revoked from `PUBLIC`** in the init script (every `pg_catalog` overload, found through `pg_proc`). Large objects would bypass the schema storage quota, and advisory locks are shared across sandboxes. Nothing is granted back, since the app doesn't use them.
 - **Introspection** reads `pg_catalog` directly, not `information_schema`.
 - **Type safety:** TypeScript types are generated from FastAPI's OpenAPI schema with `openapi-typescript` and never written by hand.
 - **Sessions in code:**
   - the `Session` dataclass is loaded with psycopg's `class_row`;
   - all identifiers are built with `psycopg.sql.Identifier`, and utility statements (`CREATE ROLE`, `ALTER ROLE`) take values through `sql.Literal`, since they can't use bind parameters;
-  - creation is serialized with `pg_advisory_xact_lock(CREATE_LOCK_KEY)` so the cap can't be raced;
+  - creation is serialized with `LOCK TABLE app.sandbox_sessions IN SHARE ROW EXCLUSIVE MODE` so the cap can't be raced. Not an advisory lock: those are database-wide, so a sandbox could hold the key and stall creation; sandbox roles cannot lock the table;
+  - admin pool connections run with `lock_timeout=5s` and `statement_timeout=30s` (startup options in `create_admin_pool`), so the control plane never waits forever;
   - `_drop_sandbox` works on partial leftovers and checks the hex ID against `[0-9a-f]{32}`.
 - **Test fixtures** (`tests/conftest.py`):
   - `clean_sandboxes` drops every sandbox before and after each test, using its own SQL rather than app code;

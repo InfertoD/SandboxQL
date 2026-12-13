@@ -1,5 +1,7 @@
 """Session lifecycle: provisioning, isolation, expiry, reset, drop and the reaper (PLAN.md P1)."""
 
+import asyncio
+import contextlib
 from collections.abc import Callable
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -11,8 +13,8 @@ from pydantic import SecretStr
 
 from app import sessions
 from app.config import Settings
-from app.db import AdminPool, role_password
-from app.sessions import SessionLimitReached, SessionNotFound, role_name, schema_name
+from app.db import AdminPool, connect_runner, role_name, role_password, schema_name
+from app.sessions import SessionLimitReached, SessionNotFound
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("clean_sandboxes")]
 
@@ -162,6 +164,58 @@ async def test_create_fails_when_active_session_cap_is_reached(
     await sessions.create_session(pool, capped)
 
 
+async def test_concurrent_creates_never_exceed_the_cap(
+    pool: AdminPool, settings: Settings, admin_conn: psycopg.Connection
+) -> None:
+    capped = settings.model_copy(update={"max_active_sessions": 3})
+
+    results = await asyncio.gather(
+        *(sessions.create_session(pool, capped) for _ in range(6)), return_exceptions=True
+    )
+
+    created = [r for r in results if isinstance(r, sessions.Session)]
+    refused = [r for r in results if isinstance(r, SessionLimitReached)]
+    assert (len(created), len(refused)) == (3, 3)
+    assert admin_conn.execute("SELECT count(*) FROM app.sandbox_sessions").fetchone() == (3,)
+
+
+async def test_a_sandbox_holding_advisory_locks_does_not_block_creation(
+    pool: AdminPool, settings: Settings, connect_as_session: ConnectAs
+) -> None:
+    session = await sessions.create_session(pool, settings)
+    conn = connect_as_session(session.id)
+    # The key the creation lock used to be, plus an arbitrary one. Since the init script
+    # revokes the advisory lock functions, taking them may also fail outright: either way,
+    # a sandbox must not be able to stall session creation.
+    for key in (0x5A4D_B0C5, 1):
+        with contextlib.suppress(errors.InsufficientPrivilege):
+            conn.execute("SELECT pg_advisory_lock(%s)", (key,))
+
+    await asyncio.wait_for(sessions.create_session(pool, settings), timeout=5)
+
+
+async def test_a_sandbox_cannot_lock_the_sessions_table(
+    pool: AdminPool, settings: Settings, connect_as_session: ConnectAs
+) -> None:
+    session = await sessions.create_session(pool, settings)
+    conn = connect_as_session(session.id)
+
+    with pytest.raises(errors.InsufficientPrivilege), conn.transaction():
+        conn.execute("LOCK TABLE app.sandbox_sessions IN SHARE ROW EXCLUSIVE MODE")
+
+
+async def test_admin_pool_connections_have_timeouts(pool: AdminPool) -> None:
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT name, setting FROM pg_settings "
+            "WHERE name IN ('statement_timeout', 'lock_timeout')"
+        )
+        timeouts: dict[str, str] = dict(await cur.fetchall())
+
+    assert int(timeouts["lock_timeout"]) > 0
+    assert int(timeouts["statement_timeout"]) > 0
+
+
 async def test_failed_create_leaves_nothing_behind(
     pool: AdminPool, settings: Settings, admin_conn: psycopg.Connection
 ) -> None:
@@ -217,6 +271,76 @@ async def test_session_cannot_create_in_public_or_temp(
         conn.execute("CREATE TABLE public.x (id int)")
     with pytest.raises(errors.InsufficientPrivilege):
         conn.execute("CREATE TEMP TABLE x (id int)")
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT lo_from_bytea(0, 'x')",  # large objects live outside the schema quota
+        "SELECT lo_create(0)",
+        "SELECT lo_creat(-1)",
+        "SELECT pg_advisory_lock(1)",  # advisory locks are shared by the whole database
+        "SELECT pg_advisory_xact_lock(1)",
+        "SELECT pg_try_advisory_lock(1)",
+        "SELECT pg_advisory_lock_shared(1, 2)",
+    ],
+)
+async def test_session_cannot_use_large_objects_or_advisory_locks(
+    pool: AdminPool, settings: Settings, connect_as_session: ConnectAs, query: str
+) -> None:
+    session = await sessions.create_session(pool, settings)
+
+    with pytest.raises(errors.InsufficientPrivilege):
+        connect_as_session(session.id).execute(query)
+
+
+# ---------------------------------------------------------------- runner connections
+
+
+async def runner_settings(conn: psycopg.AsyncConnection) -> dict[str, str]:
+    cur = await conn.execute(
+        "SELECT name, setting FROM pg_settings WHERE name IN "
+        "('statement_timeout', 'lock_timeout', 'idle_in_transaction_session_timeout', "
+        "'search_path')"
+    )
+    return dict(await cur.fetchall())
+
+
+async def test_runner_connection_logs_in_as_the_session_role_with_pinned_settings(
+    pool: AdminPool, settings: Settings
+) -> None:
+    session = await sessions.create_session(pool, settings)
+
+    async with await connect_runner(settings, session.id) as conn:
+        cur = await conn.execute("SELECT current_user, session_user")
+        assert await cur.fetchone() == (role_name(session.id),) * 2
+        assert conn.autocommit is False
+        assert await runner_settings(conn) == {
+            "statement_timeout": str(settings.statement_timeout_ms),
+            "lock_timeout": str(settings.lock_timeout_ms),
+            "idle_in_transaction_session_timeout": str(settings.idle_in_transaction_timeout_ms),
+            "search_path": schema_name(session.id),
+        }
+
+
+async def test_runner_settings_ignore_role_settings_changed_by_the_sandbox(
+    pool: AdminPool, settings: Settings, connect_as_session: ConnectAs
+) -> None:
+    session = await sessions.create_session(pool, settings)
+    conn = connect_as_session(session.id)
+    conn.execute("ALTER ROLE CURRENT_USER SET statement_timeout = 0")
+    conn.execute("ALTER ROLE CURRENT_USER SET lock_timeout = 0")
+    conn.execute("ALTER ROLE CURRENT_USER SET idle_in_transaction_session_timeout = 0")
+    conn.execute("ALTER ROLE CURRENT_USER SET search_path = public")
+    conn.execute("ALTER ROLE CURRENT_USER IN DATABASE sandbox SET statement_timeout = 0")
+
+    async with await connect_runner(settings, session.id) as runner:
+        assert await runner_settings(runner) == {
+            "statement_timeout": str(settings.statement_timeout_ms),
+            "lock_timeout": str(settings.lock_timeout_ms),
+            "idle_in_transaction_session_timeout": str(settings.idle_in_transaction_timeout_ms),
+            "search_path": schema_name(session.id),
+        }
 
 
 # ---------------------------------------------------------------- get / touch
@@ -307,6 +431,34 @@ async def test_reset_removes_all_objects_and_keeps_the_session_usable(
         (schema_name(session.id),),
     ).fetchone() == (0,)
     conn.execute("CREATE TABLE a (id int)")  # still owns its schema
+
+
+async def test_reset_restores_the_role_settings(
+    pool: AdminPool,
+    settings: Settings,
+    connect_as_session: ConnectAs,
+    admin_conn: psycopg.Connection,
+) -> None:
+    session = await sessions.create_session(pool, settings)
+    with connect_as_session(session.id) as conn:
+        conn.execute("ALTER ROLE CURRENT_USER SET statement_timeout = 0")
+        conn.execute("ALTER ROLE CURRENT_USER SET work_mem = '1GB'")
+        conn.execute("ALTER ROLE CURRENT_USER IN DATABASE sandbox SET lock_timeout = 0")
+
+    await sessions.reset_session(pool, session.id, settings)
+
+    rows = admin_conn.execute(
+        "SELECT setdatabase, setconfig FROM pg_db_role_setting WHERE setrole = %s::regrole",
+        (role_name(session.id),),
+    ).fetchall()
+    assert len(rows) == 1
+    database, config = rows[0]
+    assert database == 0  # no per-database overrides survive
+    assert set(config) == {
+        f"search_path={schema_name(session.id)}",
+        f"statement_timeout={settings.statement_timeout_ms}ms",
+        f"lock_timeout={settings.lock_timeout_ms}ms",
+    }
 
 
 async def test_reset_unknown_session_raises(pool: AdminPool, settings: Settings) -> None:
