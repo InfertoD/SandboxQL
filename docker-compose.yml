@@ -1,0 +1,78 @@
+# Local development: `docker compose up --build` (requires .env, see .env.example).
+# Tests:             `make test` (uses the separate, throwaway `db-test` database).
+
+x-db-base: &db-base
+  image: postgres:16
+  volumes:
+    - ./db/init:/docker-entrypoint-initdb.d:ro
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U postgres -d sandbox"]
+    interval: 2s
+    timeout: 3s
+    retries: 30
+
+services:
+  db:
+    <<: *db-base
+    environment:
+      POSTGRES_DB: sandbox
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+      SANDBOX_ADMIN_PASSWORD: ${SANDBOX_ADMIN_PASSWORD:?set it in .env}
+    volumes:
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+      - db-data:/var/lib/postgresql/data
+
+  backend:
+    build: ./backend
+    command: ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    environment:
+      DB_HOST: db
+      DB_NAME: sandbox
+      SANDBOX_ADMIN_PASSWORD: ${SANDBOX_ADMIN_PASSWORD:?set it in .env}
+      SERVER_SECRET: ${SERVER_SECRET:?set it in .env}
+    volumes:
+      - ./backend:/app
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    ports:
+      - "127.0.0.1:5173:5173"
+    depends_on:
+      - backend
+
+  # ---- test profile: isolated, in-memory database (never touches dev data) ----
+  db-test:
+    <<: *db-base
+    profiles: ["test"]
+    environment:
+      POSTGRES_DB: sandbox
+      POSTGRES_PASSWORD: test-superuser-password
+      SANDBOX_ADMIN_PASSWORD: test-admin-password
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  backend-test:
+    build: ./backend
+    profiles: ["test"]
+    command: ["pytest"]
+    environment:
+      DB_HOST: db-test
+      DB_NAME: sandbox
+      SANDBOX_ADMIN_PASSWORD: test-admin-password
+      SERVER_SECRET: test-secret-0123456789abcdef0123456789abcdef
+    volumes:
+      - ./backend:/app
+    depends_on:
+      db-test:
+        condition: service_healthy
+
+volumes:
+  db-data:

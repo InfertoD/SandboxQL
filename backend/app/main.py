@@ -1,0 +1,29 @@
+"""Application factory. Run with: uvicorn app.main:create_app --factory"""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app import api
+from app.config import Settings
+from app.db import create_admin_pool
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings.from_env()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        pool = create_admin_pool(settings)
+        await pool.open(wait=True, timeout=10)
+        app.state.settings = settings
+        app.state.pool = pool
+        try:
+            yield
+        finally:
+            await pool.close()
+
+    app = FastAPI(title="SandboxQL API", version="0.1.0", lifespan=lifespan)
+    app.include_router(api.router)
+    return app

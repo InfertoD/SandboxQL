@@ -1,0 +1,38 @@
+[project]
+name = "sandboxql-backend"
+version = "0.1.0"
+description = "SandboxQL API: isolated PostgreSQL sandboxes with structured diagnostics"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi",
+    "pydantic>=2",
+    "psycopg[binary,pool]>=3.2",
+    "pglast>=6,<7", # pglast 6.x bundles the PostgreSQL 16 parser
+    "uvicorn",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "httpx",
+    "ruff",
+    "mypy",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "ASYNC", "RUF"]
+
+[tool.mypy]
+strict = true
+files = ["app", "tests"]
