@@ -27,16 +27,13 @@ No application code exists yet. Completed so far:
 ## 3. Current Development Status
 
 - **State:** planning complete; development not started.
-- **Branch:** `docs/project-planning`, to be merged into `main`.
+- **Branch:** `main` (`docs/project-planning` merged with `--no-ff`, then deleted). Nothing pushed to `origin` yet.
 - **Last completed task:** writing the project specification and plan.
 - **Stability:** stable (documentation only).
 
 ## 4. Current Task
 
-**Adding the project documentation and workflow rules.**
-
-- Done: `SPEC.md` and `PLAN.md` committed; `CLAUDE.md` and `PROGRESS.md` created.
-- Remaining: merge `docs/project-planning` into `main` with `--no-ff`, then update this section.
+No active task. **Waiting for the next task:** Phase 0, which needs dependency approval first (see §5).
 
 ## 5. Known Issues & Limitations
 
