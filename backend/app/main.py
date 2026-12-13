@@ -1,11 +1,13 @@
 """Application factory. Run with: uvicorn app.main:create_app --factory"""
 
+import asyncio
+import contextlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app import api
+from app import api, sessions
 from app.config import Settings
 from app.db import create_admin_pool
 
@@ -19,11 +21,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await pool.open(wait=True, timeout=10)
         app.state.settings = settings
         app.state.pool = pool
+        reaper = asyncio.create_task(sessions.run_reaper(pool, settings.reaper_interval_seconds))
         try:
             yield
         finally:
+            reaper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reaper
             await pool.close()
 
     app = FastAPI(title="SandboxQL API", version="0.1.0", lifespan=lifespan)
     app.include_router(api.router)
+    api.register_error_handlers(app)
     return app
