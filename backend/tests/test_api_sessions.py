@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 
-from app.sessions import role_name
+from app.db import role_name
 
 pytestmark = pytest.mark.usefixtures("clean_sandboxes")
 

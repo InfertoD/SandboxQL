@@ -71,6 +71,13 @@ def test_session_and_limit_defaults_match_the_spec() -> None:
     assert settings.statement_timeout_ms == 2000
     assert settings.lock_timeout_ms == 1000
     assert settings.role_connection_limit == 2
+    assert settings.idle_in_transaction_timeout_ms == 5000
+
+
+def test_idle_in_transaction_timeout_is_read_from_env() -> None:
+    settings = Settings.from_env({**VALID_ENV, "IDLE_IN_TRANSACTION_TIMEOUT_MS": "7000"})
+
+    assert settings.idle_in_transaction_timeout_ms == 7000
 
 
 def test_session_settings_can_be_overridden_from_env() -> None:

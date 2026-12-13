@@ -19,7 +19,7 @@ from psycopg import AsyncConnection, sql
 from psycopg.rows import TupleRow, class_row
 
 from app.config import Settings
-from app.db import AdminPool, role_password
+from app.db import AdminPool, role_name, role_password, schema_name
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +40,6 @@ class Session:
     created_at: datetime
     last_used_at: datetime
     expires_at: datetime
-
-
-def role_name(session_id: UUID) -> str:
-    return f"sb_{session_id.hex}"
-
-
-def schema_name(session_id: UUID) -> str:
-    return f"sandbox_{session_id.hex}"
 
 
 SESSION_COLUMNS = "id, created_at, last_used_at, expires_at"
@@ -81,14 +73,7 @@ async def create_session(pool: AdminPool, settings: Settings) -> Session:
                 limit=sql.Literal(settings.role_connection_limit),
             )
         )
-        for setting, value in (
-            ("search_path", schema),
-            ("statement_timeout", sql.Literal(f"{settings.statement_timeout_ms}ms")),
-            ("lock_timeout", sql.Literal(f"{settings.lock_timeout_ms}ms")),
-        ):
-            await conn.execute(
-                sql.SQL("ALTER ROLE {} SET {} = {}").format(role, sql.Identifier(setting), value)
-            )
+        await _apply_role_settings(conn, session_id, settings)
         await conn.execute(sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(schema, role))
 
         idle_ttl = min(settings.session_idle_ttl_seconds, settings.session_max_lifetime_seconds)
@@ -124,6 +109,14 @@ async def reset_session(pool: AdminPool, session_id: UUID, settings: Settings) -
         session = await _touch(conn, session_id, settings)
         await conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(schema))
         await conn.execute(sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(schema, role))
+        # A role may change its own settings (ALTER ROLE CURRENT_USER SET ...); start clean.
+        await conn.execute(sql.SQL("ALTER ROLE {} RESET ALL").format(role))
+        await conn.execute(
+            sql.SQL("ALTER ROLE {} IN DATABASE {} RESET ALL").format(
+                role, sql.Identifier(settings.db_name)
+            )
+        )
+        await _apply_role_settings(conn, session_id, settings)
         return session
 
 
@@ -192,6 +185,22 @@ async def _fetch_session(
     if session is None:
         raise SessionNotFound
     return session
+
+
+async def _apply_role_settings(
+    conn: AsyncConnection[TupleRow], session_id: UUID, settings: Settings
+) -> None:
+    """Role defaults for direct logins. Runner connections also pin these (and more) through
+    startup options, which take precedence, see db.runner_options()."""
+    role = sql.Identifier(role_name(session_id))
+    for setting, value in (
+        ("search_path", sql.Identifier(schema_name(session_id))),
+        ("statement_timeout", sql.Literal(f"{settings.statement_timeout_ms}ms")),
+        ("lock_timeout", sql.Literal(f"{settings.lock_timeout_ms}ms")),
+    ):
+        await conn.execute(
+            sql.SQL("ALTER ROLE {} SET {} = {}").format(role, sql.Identifier(setting), value)
+        )
 
 
 async def _touch(conn: AsyncConnection[TupleRow], session_id: UUID, settings: Settings) -> Session:

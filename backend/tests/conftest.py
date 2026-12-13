@@ -10,9 +10,8 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 
 from app.config import Settings
-from app.db import AdminPool, create_admin_pool, role_password
+from app.db import AdminPool, create_admin_pool, role_name, role_password
 from app.main import create_app
-from app.sessions import role_name
 
 SANDBOX_SCHEMA_PATTERN = "^sandbox_[0-9a-f]{32}$"
 SANDBOX_ROLE_PATTERN = "^sb_[0-9a-f]{32}$"

@@ -13,8 +13,8 @@ from pydantic import SecretStr
 
 from app import sessions
 from app.config import Settings
-from app.db import AdminPool, role_password
-from app.sessions import SessionLimitReached, SessionNotFound, role_name, schema_name
+from app.db import AdminPool, connect_runner, role_name, role_password, schema_name
+from app.sessions import SessionLimitReached, SessionNotFound
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("clean_sandboxes")]
 
@@ -294,6 +294,55 @@ async def test_session_cannot_use_large_objects_or_advisory_locks(
         connect_as_session(session.id).execute(query)
 
 
+# ---------------------------------------------------------------- runner connections
+
+
+async def runner_settings(conn: psycopg.AsyncConnection) -> dict[str, str]:
+    cur = await conn.execute(
+        "SELECT name, setting FROM pg_settings WHERE name IN "
+        "('statement_timeout', 'lock_timeout', 'idle_in_transaction_session_timeout', "
+        "'search_path')"
+    )
+    return dict(await cur.fetchall())
+
+
+async def test_runner_connection_logs_in_as_the_session_role_with_pinned_settings(
+    pool: AdminPool, settings: Settings
+) -> None:
+    session = await sessions.create_session(pool, settings)
+
+    async with await connect_runner(settings, session.id) as conn:
+        cur = await conn.execute("SELECT current_user, session_user")
+        assert await cur.fetchone() == (role_name(session.id),) * 2
+        assert conn.autocommit is False
+        assert await runner_settings(conn) == {
+            "statement_timeout": str(settings.statement_timeout_ms),
+            "lock_timeout": str(settings.lock_timeout_ms),
+            "idle_in_transaction_session_timeout": str(settings.idle_in_transaction_timeout_ms),
+            "search_path": schema_name(session.id),
+        }
+
+
+async def test_runner_settings_ignore_role_settings_changed_by_the_sandbox(
+    pool: AdminPool, settings: Settings, connect_as_session: ConnectAs
+) -> None:
+    session = await sessions.create_session(pool, settings)
+    conn = connect_as_session(session.id)
+    conn.execute("ALTER ROLE CURRENT_USER SET statement_timeout = 0")
+    conn.execute("ALTER ROLE CURRENT_USER SET lock_timeout = 0")
+    conn.execute("ALTER ROLE CURRENT_USER SET idle_in_transaction_session_timeout = 0")
+    conn.execute("ALTER ROLE CURRENT_USER SET search_path = public")
+    conn.execute("ALTER ROLE CURRENT_USER IN DATABASE sandbox SET statement_timeout = 0")
+
+    async with await connect_runner(settings, session.id) as runner:
+        assert await runner_settings(runner) == {
+            "statement_timeout": str(settings.statement_timeout_ms),
+            "lock_timeout": str(settings.lock_timeout_ms),
+            "idle_in_transaction_session_timeout": str(settings.idle_in_transaction_timeout_ms),
+            "search_path": schema_name(session.id),
+        }
+
+
 # ---------------------------------------------------------------- get / touch
 
 
@@ -382,6 +431,34 @@ async def test_reset_removes_all_objects_and_keeps_the_session_usable(
         (schema_name(session.id),),
     ).fetchone() == (0,)
     conn.execute("CREATE TABLE a (id int)")  # still owns its schema
+
+
+async def test_reset_restores_the_role_settings(
+    pool: AdminPool,
+    settings: Settings,
+    connect_as_session: ConnectAs,
+    admin_conn: psycopg.Connection,
+) -> None:
+    session = await sessions.create_session(pool, settings)
+    with connect_as_session(session.id) as conn:
+        conn.execute("ALTER ROLE CURRENT_USER SET statement_timeout = 0")
+        conn.execute("ALTER ROLE CURRENT_USER SET work_mem = '1GB'")
+        conn.execute("ALTER ROLE CURRENT_USER IN DATABASE sandbox SET lock_timeout = 0")
+
+    await sessions.reset_session(pool, session.id, settings)
+
+    rows = admin_conn.execute(
+        "SELECT setdatabase, setconfig FROM pg_db_role_setting WHERE setrole = %s::regrole",
+        (role_name(session.id),),
+    ).fetchall()
+    assert len(rows) == 1
+    database, config = rows[0]
+    assert database == 0  # no per-database overrides survive
+    assert set(config) == {
+        f"search_path={schema_name(session.id)}",
+        f"statement_timeout={settings.statement_timeout_ms}ms",
+        f"lock_timeout={settings.lock_timeout_ms}ms",
+    }
 
 
 async def test_reset_unknown_session_raises(pool: AdminPool, settings: Settings) -> None:

@@ -38,6 +38,7 @@ class Settings(BaseModel):
     statement_timeout_ms: int = Field(default=2000, gt=0)
     lock_timeout_ms: int = Field(default=1000, gt=0)
     role_connection_limit: int = Field(default=2, gt=0)
+    idle_in_transaction_timeout_ms: int = Field(default=5000, gt=0)
 
     @model_validator(mode="after")
     def _idle_ttl_within_lifetime(self) -> Self:
