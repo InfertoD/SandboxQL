@@ -15,7 +15,7 @@ from psycopg import AsyncConnection, sql
 from psycopg.pq.abc import PGresult
 from psycopg.rows import TupleRow
 
-from app import sessions
+from app import diagnostics, sessions
 from app.config import Settings
 from app.db import AdminPool, connect_runner, schema_name
 from app.models import CellValue, ExecuteResponse, ResultColumn, SqlError, StatementResult
@@ -185,7 +185,7 @@ async def _run(
     except QuotaExceeded as exc:
         error = SqlError(category="limit", message=str(exc))
     except psycopg.Error as exc:
-        error = _database_error(exc)
+        error = diagnostics.from_psycopg(exc, current)
 
     await _roll_back(conn, settings, session_id)
     for result in results:
@@ -363,17 +363,6 @@ async def _roll_back(conn: AsyncConnection[TupleRow], settings: Settings, sessio
 
 
 # ---------------------------------------------------------------- helpers
-
-
-def _database_error(exc: psycopg.Error) -> SqlError:
-    """Basic mapping; Phase 3 adds the full category table and exact positions (SPEC.md §5.3)."""
-    return SqlError(
-        category="timeout" if exc.sqlstate == "57014" else "other",
-        sqlstate=exc.sqlstate,
-        message=exc.diag.message_primary or str(exc),
-        detail=exc.diag.message_detail,
-        hint=exc.diag.message_hint,
-    )
 
 
 def _elapsed_ms(started: float) -> float:
