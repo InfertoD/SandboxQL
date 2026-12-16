@@ -76,14 +76,32 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 
 ## 3. Current Development Status
 
-- **State:** under development. Phases 0-2 and the Phase 2 review fixes are complete and verified; Phase 3 is next.
-- **Branch:** `main`. `fix/phase-2-review` was merged with `--no-ff`. Phase 2 and these fixes are not pushed to `origin`.
-- **Last completed task:** Phase 2 review fixes.
-- **Stability:** stable. Verified: `pytest` 335 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
+- **State:** under development. Phases 0-2 and the Phase 2 review fixes are complete and merged. Phase 3 (constraint diagnostics) is in progress: only the failing tests exist, no application code.
+- **Branch:** `feature/constraint-diagnostics`, created from `main` at `da8e498`. Not merged, not pushed. Latest commit `d28e8a0`. Phase 2 and its fixes are not pushed to `origin` either.
+- **Last completed task:** Phase 2 review fixes (on `main`).
+- **Stability:** `main` is stable (335 passed). The feature branch is intentionally red: 46 failed (all new tests, expected), 335 passed. `ruff check`, `ruff format --check` and `mypy --strict` are clean.
 
 ## 4. Current Task
 
-No active task. **Waiting for the next task:** Phase 3, constraint diagnostics (see §6).
+**Phase 3: constraint diagnostics** (`PLAN.md` P3), branch `feature/constraint-diagnostics`.
+
+- **Done (2 commits):**
+  - `a1674ee` `refactor(tests)`: the `Sandbox` helper and `sandbox` fixture moved from `tests/test_executor.py` to `tests/conftest.py`.
+  - `d28e8a0` `test(back)`: new `backend/tests/test_diagnostics.py` (45 cases) and 1 test in `backend/tests/test_api_execute.py`.
+  - The tests were checked as satisfiable with a throwaway mapping in a container copy (381 passed). That code was discarded; nothing of it is in the repo.
+- **Stopping point:** WAITING FOR THE USER'S APPROVAL to write the main code. Do not start implementing before it.
+- **Remaining:**
+  1. New `backend/app/diagnostics.py`: psycopg error -> `SqlError`. Category and `constraint_type` by SQLSTATE, with a class fallback for 22, 53 and 54; table, column and constraint names; `position`.
+  2. Replace `_database_error` in `backend/app/executor.py` with it.
+  3. Verify (pytest, ruff, mypy), run the `documenter`, merge `--no-ff` into `main`.
+- **PostgreSQL 16 facts the tests rely on:**
+  - NOT NULL violations have no constraint name, only the column.
+  - Deleting a referenced parent row reports the CHILD table (the one owning the FK).
+  - A row with no matching partition is 23514 with no constraint name.
+  - `temp_file_limit` exceeded is 53400 (category `limit`).
+  - A violated unique index without a constraint reports the index name as `constraint_name`.
+  - A deferred constraint failing at COMMIT has no statement and no position.
+  - `diag.statement_position` is a 1-based character index within the statement.
 
 ## 5. Known Issues & Limitations
 
@@ -102,9 +120,9 @@ No active task. **Waiting for the next task:** Phase 3, constraint diagnostics (
 - **Disk used by tables dropped within the same run is invisible to the quota until the run ends:** repeated CREATE/INSERT/DROP TABLE in one run can use more disk for a moment than the quota allows (measured: three 8 MB rounds took the database from 7 to 34 MB). A single statement can also write for up to its 2 s timeout. Phase 5.
 - **A session role can still change its own password** (`ALTER ROLE CURRENT_USER PASSWORD 'x'`), which would lock that session out of its own role. PostgreSQL gives a non-superuser setup no way to forbid it. The Phase 2 validator covers it: `AlterRoleStmt` is not on the allowlist. Other self-set role settings (e.g. `work_mem`) also persist until the next reset; runner startup options pin only the four limits.
 - **Concurrent drops of the same sandbox can race.** This happens if the reaper and `DELETE /api/sessions/{id}` hit the same sandbox at the same moment. The loser can fail on `DROP OWNED BY` for a role that no longer exists: the reaper logs it, while the API would return a 500. It's rare and nothing leaks, since the next reaper tick cleans up. Fix it in Phase 5 hardening, for example by locking the session row (`SELECT … FOR UPDATE`) in `_drop_sandbox`. Not with an advisory lock: the advisory lock functions are revoked from `PUBLIC`, including `sandbox_admin`.
-- **Basic error categories.** Only `timeout`, `limit`, `forbidden` and `syntax` are set. Every other database error is `other`, with sqlstate, message, detail and hint. Constraint fields and `position` for database errors come in Phase 3.
+- **Basic error categories (until Phase 3 is merged).** On `main` only `timeout`, `limit`, `forbidden` and `syntax` are set. Every other database error is `other`, with sqlstate, message, detail and hint. Constraint fields and `position` for database errors are Phase 3 (in progress, tests only).
 - **`ExecuteResponse.schema` is always null** until Phase 4.
-- **Memory and response size.** A single huge cell (e.g. `repeat('x', 500000000)`) is loaded into backend memory before being cut to 1000 characters, and there is no cap on total response size (wide rows x 500 rows x 50 statements). Phase 5.
+- **Memory and response size.** A single huge cell (e.g. `repeat('x', 500000000)`) is loaded into backend memory before being cut to 1000 characters, and there is no cap on total response size (wide rows x 500 rows x 50 statements). Database error messages have no length cap either: an error can quote a huge value (e.g. `repeat('x', 1000000)::int`). That last point is reasoned, not measured. Phase 5.
 - **No whole-run time limit**, only per statement: 50 statements can hold one of the 8 run slots for about 100 s. Phase 5.
 - **Refused types:** `ALTER TYPE ... ADD VALUE` (`AlterEnumStmt`) and composite types (`CompositeTypeStmt`) are rejected because SPEC §6.3 does not list them.
 - `GET /api/sessions/{id}` deliberately does not extend the TTL; only `/execute` does.
@@ -113,7 +131,7 @@ No active task. **Waiting for the next task:** Phase 3, constraint diagnostics (
 
 ## 6. Next Steps
 
-1. **Phase 3: constraint diagnostics** (`PLAN.md` P3), on branch `feature/constraint-diagnostics`. Tests first (TDD, see `CLAUDE.md`). Extends `_database_error` in `executor.py`: full category table, constraint fields, exact `position`.
+1. **Phase 3: constraint diagnostics** (`PLAN.md` P3), on branch `feature/constraint-diagnostics`. Tests are written and red (see §4). Get the user's approval, then implement `backend/app/diagnostics.py` and replace `_database_error` in `executor.py` until all 381 tests pass. Do not weaken tests; if one is wrong, say so. Then run the `documenter` and merge `--no-ff`.
 2. Phases 4 -> 5 (introspection, hardening), then 6 -> 9 (frontend, CI, deployment).
 
 ## 7. Important Technical Decisions
@@ -153,6 +171,7 @@ No active task. **Waiting for the next task:** Phase 3, constraint diagnostics (
 - **Test fixtures** (`tests/conftest.py`):
   - `clean_sandboxes` drops every sandbox before and after each test, using its own SQL rather than app code;
   - `connect_as_session` logs in exactly as user SQL will;
+  - `sandbox` (with its `Sandbox` helper) is shared by `test_executor.py` and `test_diagnostics.py`;
   - `make_client(**overrides)` builds an app with modified settings. Overrides go through `model_copy`, which skips validation, so pass a `SecretStr` for secrets.
 - **Testing:** tests run against a real PostgreSQL 16 in a separate `db-test` container on tmpfs, never against the dev database. The test DB uses the same init script as dev. Tests write the test first, then the code.
 - **Config:** a frozen Pydantic `Settings.from_env()`; `pydantic-settings` is not used. The admin pool runs in autocommit mode; multi-step operations use `conn.transaction()`.
