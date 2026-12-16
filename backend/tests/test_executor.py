@@ -4,8 +4,6 @@ real PostgreSQL; nothing is mocked. Limits are lowered through settings to keep 
 import asyncio
 import time
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
-from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg
@@ -16,40 +14,13 @@ from app import executor, sessions
 from app.config import Settings
 from app.db import AdminPool, connect_runner, role_name, schema_name
 from app.executor import RunLimiter
-from app.models import ExecuteResponse, StatementResult
+from app.models import ExecuteResponse
+from tests.conftest import Sandbox
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("clean_sandboxes")]
 
 # Burns CPU without temp files; pg_sleep is not available to sandboxes.
 SLOW_QUERY = "SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b"
-
-
-@dataclass
-class Sandbox:
-    id: UUID
-    pool: AdminPool
-    settings: Settings
-    limiter: RunLimiter
-
-    async def run(self, sql: str, **overrides: Any) -> ExecuteResponse:
-        settings = self.settings.model_copy(update=overrides)
-        return await executor.run_sql(self.pool, settings, self.limiter, self.id, sql)
-
-    async def ok(self, sql: str, **overrides: Any) -> list[StatementResult]:
-        """Run SQL that must succeed and return its statement results."""
-        response = await self.run(sql, **overrides)
-        assert response.error is None
-        assert response.committed
-        return response.results
-
-    async def scalar(self, sql: str) -> object:
-        return (await self.ok(sql))[0].rows[0][0]
-
-
-@pytest.fixture
-async def sandbox(pool: AdminPool, settings: Settings) -> Sandbox:
-    session = await sessions.create_session(pool, settings)
-    return Sandbox(session.id, pool, settings, RunLimiter(settings.max_concurrent_runs))
 
 
 async def wait_until(condition: Callable[[], bool], message: str) -> None:
