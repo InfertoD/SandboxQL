@@ -1,8 +1,12 @@
 """HTTP contract of POST /api/sessions/{id}/execute (SPEC.md §5.1)."""
 
 import json
+import re
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
@@ -125,3 +129,95 @@ def test_openapi_documents_execute_for_type_generation(client: TestClient) -> No
     responses = openapi["paths"]["/api/sessions/{session_id}/execute"]["post"]["responses"]
     assert {"200", "404", "413", "422"} <= set(responses)
     assert "schema" in openapi["components"]["schemas"]["ExecuteResponse"]["properties"]
+
+
+# ---------------------------------------------------------------- the session ID stays secret
+
+
+def test_nothing_a_sandbox_can_see_leads_to_another_session(
+    client: TestClient, connect_as_session: Callable[[UUID], psycopg.Connection]
+) -> None:
+    """The ID is the API's only credential. Every sandbox can list all schemas, roles and
+    connections, so none of those names may contain an ID or work as one."""
+    victim, attacker = (client.post("/api/sessions").json()["session_id"] for _ in range(2))
+    connect_as_session(UUID(victim))  # makes the victim show up in pg_stat_activity too
+
+    response = client.post(
+        f"/api/sessions/{attacker}/execute",
+        json={
+            "sql": "SELECT nspname FROM pg_namespace;"
+            "SELECT rolname FROM pg_roles;"
+            "SELECT s::text FROM pg_stat_activity s;"
+            "SELECT s::text FROM pg_db_role_setting s"
+        },
+    ).json()
+
+    assert response["error"] is None
+    schemas, _, activity, _ = response["results"]
+    visible = json.dumps(response["results"])
+    assert sum(name.startswith("sandbox_") for (name,) in schemas["rows"]) == 2
+    assert activity["row_count"] >= 2
+    assert victim not in visible
+    assert UUID(victim).hex not in visible
+    candidates = set(re.findall(r"[0-9a-f]{32}", visible))
+    assert candidates
+    for candidate in candidates:
+        assert client.get(f"/api/sessions/{candidate}").status_code == 404
+
+
+def test_unhandled_errors_do_not_log_the_session_id(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    session_id = str(uuid4())
+    client.app.state.pool = None  # type: ignore[attr-defined]  # any route touching the DB fails
+    raw = TestClient(client.app, raise_server_exceptions=False)
+
+    assert raw.get(f"/api/sessions/{session_id}").status_code == 500
+
+    assert "unhandled error on GET /api/sessions/" in caplog.text
+    assert session_id not in caplog.text
+
+
+# ---------------------------------------------------------------- reset during a run
+
+
+def test_reset_during_a_run_stops_it_and_lets_queued_runs_continue(
+    client: TestClient, url: str, admin_conn: psycopg.Connection
+) -> None:
+    """The run holds a lock on `t` for several seconds, which DROP SCHEMA would wait for."""
+    client.post(url, json={"sql": "CREATE TABLE t (id int)"})
+    slow = "SELECT count(*) FROM generate_series(1, 2500) a, generate_series(1, 2500) b;"
+
+    with ThreadPoolExecutor() as threads:
+        active = threads.submit(
+            client.post, url, json={"sql": "INSERT INTO t VALUES (1);" + slow * 40}
+        )
+        deadline = time.monotonic() + 5
+        while not admin_conn.execute(
+            "SELECT 1 FROM pg_stat_activity WHERE usename ~ '^sb_' AND query ~ 'generate_series'"
+        ).fetchone():
+            assert time.monotonic() < deadline, "the run did not start"
+            time.sleep(0.02)
+        queued = threads.submit(client.post, url, json={"sql": "CREATE TABLE later (id int)"})
+        time.sleep(0.2)
+
+        started = time.monotonic()
+        reset = client.post(url.replace("/execute", "/reset"))
+        elapsed = time.monotonic() - started
+
+    assert reset.status_code == 200
+    assert elapsed < 3
+    assert active.result().status_code == 200
+    assert active.result().json()["error"]["message"]
+    assert active.result().json()["committed"] is False
+    # The queued run waits for the reset and then works on the empty sandbox.
+    assert queued.result().status_code == 200
+    assert queued.result().json()["committed"] is True
+    tables = client.post(
+        url,
+        json={
+            "sql": "SELECT relname FROM pg_class WHERE relkind = 'r' "
+            "AND relnamespace = current_schema()::regnamespace"
+        },
+    ).json()
+    assert tables["results"][0]["rows"] == [["later"]]

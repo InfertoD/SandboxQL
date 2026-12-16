@@ -3,7 +3,7 @@ real PostgreSQL; nothing is mocked. Limits are lowered through settings to keep 
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID, uuid4
@@ -13,7 +13,7 @@ import pytest
 
 from app import executor, sessions
 from app.config import Settings
-from app.db import AdminPool, role_name, schema_name
+from app.db import AdminPool, connect_runner, role_name, schema_name
 from app.executor import RunLimiter
 from app.models import ExecuteResponse, StatementResult
 
@@ -402,6 +402,118 @@ async def test_storage_quota_rolls_the_run_back(sandbox: Sandbox) -> None:
     assert await sandbox.scalar("SELECT count(*) FROM t") == 0
 
 
+@pytest.mark.parametrize(
+    "template",
+    [
+        pytest.param("{insert}", id="insert"),
+        pytest.param("WITH x AS ({insert} RETURNING 1) SELECT count(*) FROM x", id="inside-select"),
+        pytest.param("EXPLAIN ANALYZE {insert}", id="explain-analyze"),
+    ],
+)
+async def test_storage_quota_stops_the_run_at_the_first_breach(
+    sandbox: Sandbox, template: str
+) -> None:
+    """Checked only at the end, 50 statements could fill the disk before being rolled back."""
+    await sandbox.ok("CREATE TABLE t (v text)")
+    insert = "INSERT INTO t SELECT repeat('x', 1000) FROM generate_series(1, 2000)"
+    statement = template.format(insert=insert)
+
+    response = await sandbox.run(";".join([statement] * 4), schema_quota_bytes=1_000_000)
+
+    assert [r.status for r in response.results] == ["rolled_back"]
+    assert not response.committed
+    assert response.error is not None
+    assert (response.error.category, response.error.statement_index) == ("limit", 0)
+    _, count = await sandbox.ok(
+        "INSERT INTO t VALUES ('small'); SELECT count(*) FROM t", schema_quota_bytes=1_000_000
+    )
+    assert count.rows == [[1]]
+
+
+async def test_limits_cannot_be_changed_through_pg_settings(sandbox: Sandbox) -> None:
+    """Updating this view acts like SET, but looks like an ordinary UPDATE to the validator."""
+    response = await sandbox.run(
+        "UPDATE pg_settings SET setting = '0' WHERE name = 'statement_timeout'"
+    )
+
+    assert not response.committed
+    assert response.error is not None
+    assert response.error.sqlstate == "42501"
+    assert await sandbox.scalar("SELECT count(*) FROM pg_settings WHERE name = 'work_mem'") == 1
+
+
+FAKE_PG_CLASS = 'CREATE TABLE pg_class (oid oid, relnamespace oid, relkind "char", relname name)'
+FILL_BIG = "INSERT INTO big SELECT repeat('x', 1000) FROM generate_series(1, 20000)"
+
+
+async def test_a_fake_pg_class_does_not_hide_storage_from_the_quota(sandbox: Sandbox) -> None:
+    await sandbox.ok(f"{FAKE_PG_CLASS}; CREATE TABLE big (v text)")
+    redirect = (
+        "UPDATE pg_settings SET setting = current_schema() || ', pg_catalog' "
+        "WHERE name = 'search_path'"
+    )
+
+    plain = await sandbox.run(FILL_BIG)
+    redirected = await sandbox.run(f"{redirect}; {FILL_BIG}")
+
+    assert plain.error is not None
+    assert plain.error.category == "limit"
+    assert not redirected.committed
+    assert await sandbox.scalar("SELECT count(*) FROM big") == 0
+
+
+@pytest.fixture
+async def shadowed_runner(sandbox: Sandbox) -> AsyncIterator[psycopg.AsyncConnection]:
+    """A runner whose sandbox shadows the catalog: fakes are found before pg_catalog."""
+    async with await connect_runner(sandbox.settings, sandbox.id) as conn:
+        await conn.execute(FAKE_PG_CLASS)
+        await conn.execute("CREATE TABLE big (v text)")
+        for signature, body in [
+            ("pg_total_relation_size(oid) RETURNS int8", "SELECT 0::int8"),
+            ("pg_total_relation_size(regclass) RETURNS int8", "SELECT 0::int8"),
+            ("format_type(int, int) RETURNS text", "SELECT 'fake'"),
+        ]:
+            await conn.execute(f"CREATE FUNCTION {signature} LANGUAGE sql AS $${body}$$")  # type: ignore[arg-type]
+        cur = await conn.execute("SELECT current_schema()")
+        row = await cur.fetchone()
+        assert row is not None
+        await conn.execute(f"SET search_path = {row[0]}, pg_catalog")
+        await conn.commit()
+        yield conn
+
+
+async def test_usage_ignores_shadowed_catalog_names(
+    sandbox: Sandbox, shadowed_runner: psycopg.AsyncConnection
+) -> None:
+    await shadowed_runner.execute(FILL_BIG)
+
+    size, tables = await executor._usage(shadowed_runner, sandbox.id)
+
+    assert size > 20_000_000
+    assert tables == 2
+
+
+async def test_column_types_ignore_shadowed_catalog_names(
+    shadowed_runner: psycopg.AsyncConnection,
+) -> None:
+    header = (await shadowed_runner.execute("SELECT 1 AS a")).pgresult
+
+    (column,) = await executor._columns(shadowed_runner, header)
+
+    assert column.type_name == "integer"
+
+
+async def test_cleanup_after_a_rollback_ignores_shadowed_catalog_names(
+    sandbox: Sandbox, shadowed_runner: psycopg.AsyncConnection
+) -> None:
+    await shadowed_runner.execute(FILL_BIG)
+
+    await executor._roll_back(shadowed_runner, sandbox.settings, sandbox.id)
+
+    cur = await shadowed_runner.execute("SELECT pg_catalog.pg_table_size('big'::regclass)")
+    assert await cur.fetchone() == (8192,)  # an empty table with its TOAST index
+
+
 async def test_indexes_count_towards_the_storage_quota(sandbox: Sandbox) -> None:
     """The table alone stays under the limit; table plus index does not."""
     await sandbox.ok(
@@ -515,6 +627,60 @@ async def test_dropping_the_session_while_its_run_is_queued_is_session_not_found
 
     with pytest.raises(sessions.SessionNotFound):
         await queued
+
+
+async def test_reset_at_any_moment_of_a_run_never_crashes_either(
+    sandbox: Sandbox, admin_conn: psycopg.Connection
+) -> None:
+    """The short delays hit a run that is still connecting, when it has nothing to roll back."""
+    sql = "CREATE TABLE t (id int);" + "SELECT count(*) FROM generate_series(1, 300000);" * 20
+
+    for delay in [0, 0.002, 0.005, 0.01, 0.015, 0.02, 0.03, 0.05, 0.1]:
+        run = asyncio.create_task(sandbox.run(sql))
+        await asyncio.sleep(delay)
+
+        async with asyncio.timeout(3):
+            await executor.reset_sandbox(
+                sandbox.pool, sandbox.settings, sandbox.limiter, sandbox.id
+            )
+            response = await run
+
+        assert response.committed == (response.error is None)
+
+
+async def test_reset_does_not_wait_for_a_run_that_has_no_slot_yet(sandbox: Sandbox) -> None:
+    sandbox.limiter = RunLimiter(max_concurrent=1)
+    async with sandbox.limiter.slot(uuid4()):  # another sandbox uses the only slot
+        queued = asyncio.create_task(sandbox.run("SELECT 1"))
+        await asyncio.sleep(0.05)
+
+        async with asyncio.timeout(3):
+            await executor.reset_sandbox(
+                sandbox.pool, sandbox.settings, sandbox.limiter, sandbox.id
+            )
+
+    assert (await queued).committed
+
+
+async def test_resets_at_the_same_time_all_succeed(sandbox: Sandbox) -> None:
+    run = asyncio.create_task(sandbox.run(";".join([SLOW_QUERY] * 5)))
+    await asyncio.sleep(0.2)
+
+    async with asyncio.timeout(4):
+        await asyncio.gather(
+            *(
+                executor.reset_sandbox(sandbox.pool, sandbox.settings, sandbox.limiter, sandbox.id)
+                for _ in range(3)
+            )
+        )
+
+    assert (await run).error is not None
+    assert await sandbox.scalar("SELECT 1") == 1
+
+
+async def test_resetting_an_unknown_session_is_session_not_found(sandbox: Sandbox) -> None:
+    with pytest.raises(sessions.SessionNotFound):
+        await executor.reset_sandbox(sandbox.pool, sandbox.settings, sandbox.limiter, uuid4())
 
 
 async def is_blocked(limiter: RunLimiter, session_id: UUID) -> bool:

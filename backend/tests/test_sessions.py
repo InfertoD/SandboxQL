@@ -64,6 +64,17 @@ def test_role_password_is_deterministic_and_secret_dependent(settings: Settings)
     assert role_password(settings, session_id) != role_password(other_secret, session_id)
 
 
+def test_names_reveal_neither_the_session_id_nor_the_password(settings: Settings) -> None:
+    session_id = UUID("12345678-1234-5678-1234-567812345678")
+    password = role_password(settings, session_id)
+
+    name = role_name(settings, session_id).removeprefix("sb_")
+
+    assert session_id.hex not in name
+    # Any shared run of 8 hex digits would mean the two values have material in common.
+    assert not any(name[i : i + 8] in password for i in range(len(name) - 7))
+
+
 # ---------------------------------------------------------------- create
 
 
@@ -283,9 +294,17 @@ async def test_session_cannot_create_in_public_or_temp(
         "SELECT pg_advisory_xact_lock(1)",
         "SELECT pg_try_advisory_lock(1)",
         "SELECT pg_advisory_lock_shared(1, 2)",
+        # these three change limits, hold a run slot, or message other sandboxes
+        "SELECT set_config('statement_timeout', '0', false)",
+        "UPDATE pg_settings SET setting = '0' WHERE name = 'statement_timeout'",
+        "SELECT pg_sleep(0)",
+        "SELECT pg_sleep_for('0 s')",
+        "SELECT pg_sleep_until(now())",
+        "SELECT x.pg_sleep FROM abs(0::float8) x",
+        "SELECT pg_notify('channel', 'x')",
     ],
 )
-async def test_session_cannot_use_large_objects_or_advisory_locks(
+async def test_session_role_cannot_use_revoked_features_even_without_the_validator(
     pool: AdminPool, settings: Settings, connect_as_session: ConnectAs, query: str
 ) -> None:
     session = await sessions.create_session(pool, settings)
@@ -546,3 +565,34 @@ async def test_reap_sweeps_orphaned_roles_and_schemas(
         assert schema_exists(admin_conn, schema_name(active.id))
     finally:
         admin_conn.execute("DROP SCHEMA IF EXISTS unrelated_schema")
+
+
+async def test_reap_drops_an_expired_row_whose_role_and_schema_are_gone(
+    pool: AdminPool, settings: Settings, admin_conn: psycopg.Connection
+) -> None:
+    session = await sessions.create_session(pool, settings)
+    admin_conn.execute(
+        sql.SQL("DROP SCHEMA {}").format(sql.Identifier(schema_name(settings, session.id)))
+    )
+    role = sql.Identifier(role_name(settings, session.id))
+    admin_conn.execute(sql.SQL("DROP OWNED BY {}").format(role))
+    admin_conn.execute(sql.SQL("DROP ROLE {}").format(role))
+    expire(admin_conn, session.id)
+
+    assert await sessions.reap_once(pool, settings) == 1
+
+    assert not session_row_exists(admin_conn, session.id)
+
+
+async def test_reap_never_mistakes_a_session_being_created_for_an_orphan(
+    pool: AdminPool, settings: Settings, admin_conn: psycopg.Connection
+) -> None:
+    created, *dropped = await asyncio.gather(
+        asyncio.gather(*(sessions.create_session(pool, settings) for _ in range(10))),
+        *(sessions.reap_once(pool, settings) for _ in range(10)),
+    )
+
+    assert dropped == [0] * 10
+    for session in created:
+        assert role_exists(admin_conn, role_name(settings, session.id))
+        assert schema_exists(admin_conn, schema_name(settings, session.id))

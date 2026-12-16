@@ -205,6 +205,7 @@ def test_one_forbidden_statement_rejects_the_whole_run_and_is_located(settings: 
         "current_setting('server_version')",
         "pg_sleep(10)",
         "pg_sleep_for('10 s')",
+        "pg_notify('channel', 'x')",
         "pg_advisory_lock(1)",
         "pg_try_advisory_xact_lock(1)",
         "pg_terminate_backend(1)",
@@ -236,6 +237,10 @@ def test_denied_functions_are_forbidden(call: str, settings: Settings) -> None:
         pytest.param("SELECT pg_catalog.pg_sleep(1)", id="schema-qualified"),
         pytest.param('SELECT "pg_sleep"(1)', id="quoted"),
         pytest.param("SELECT (1::float8).pg_sleep", id="attribute-notation"),
+        # `x.f` calls f(x) when x has no column f; the parser only sees a column reference
+        pytest.param("SELECT x.pg_sleep FROM abs(1::float8) x", id="column-notation"),
+        pytest.param("SELECT x.current_setting FROM lower('a') x", id="column-notation-setting"),
+        pytest.param("SELECT s.t.pg_sleep FROM s.t", id="column-notation-with-schema"),
         pytest.param("SELECT * FROM pg_sleep(1)", id="from-clause"),
         pytest.param("SELECT 1 WHERE (SELECT pg_sleep(1)) IS NULL", id="subquery"),
         pytest.param("WITH x AS (SELECT pg_sleep(1)) SELECT * FROM x", id="cte"),
@@ -256,6 +261,9 @@ def test_denied_function_is_found_wherever_it_hides(sql: str, settings: Settings
         pytest.param("SELECT 'pg_sleep(1)'", id="inside-a-string"),
         pytest.param("SELECT 1 -- pg_sleep(1)", id="inside-a-comment"),
         pytest.param("CREATE TABLE t (pg_sleep int)", id="as-a-column-name"),
+        pytest.param("SELECT pg_sleep FROM t", id="unqualified-column"),  # can never be a call
+        pytest.param("SELECT pg_sleep.id FROM t AS pg_sleep", id="as-a-table-alias"),
+        pytest.param("SELECT t.id, t.* FROM t", id="qualified-columns-and-star"),
         pytest.param("SELECT lower('A'), log(10), pg_size_pretty(1::bigint)", id="similar-names"),
     ],
 )
