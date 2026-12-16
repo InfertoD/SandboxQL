@@ -37,6 +37,9 @@ CLASS_CATEGORIES: dict[str, Category] = {
     "54": "limit",  # program limit exceeded
 }
 
+# PostgreSQL quotes values in full, so error text can be megabytes long. Same as the cell limit.
+MAX_ERROR_TEXT_CHARS = 1000
+
 
 def from_psycopg(exc: psycopg.Error, statement: Statement | None) -> SqlError:
     """Describe `exc`. `statement` is the one that failed, or None if the COMMIT did.
@@ -46,15 +49,20 @@ def from_psycopg(exc: psycopg.Error, statement: Statement | None) -> SqlError:
         category=CATEGORIES.get(sqlstate) or CLASS_CATEGORIES.get(sqlstate[:2], "other"),
         constraint_type=CONSTRAINT_TYPES.get(sqlstate),
         sqlstate=exc.sqlstate,
-        message=exc.diag.message_primary or str(exc),
-        detail=exc.diag.message_detail,
-        hint=exc.diag.message_hint,
+        message=(exc.diag.message_primary or str(exc))[:MAX_ERROR_TEXT_CHARS],
+        detail=_shorten(exc.diag.message_detail),
+        hint=_shorten(exc.diag.message_hint),
+        # Names are never cut, since the UI looks them up in the schema tree.
         # `diag.schema_name` is left out on purpose: sandbox schema names are internal.
         table_name=exc.diag.table_name,
         column_name=exc.diag.column_name,
         constraint_name=exc.diag.constraint_name,
         position=_position(exc, statement),
     )
+
+
+def _shorten(text: str | None) -> str | None:
+    return text[:MAX_ERROR_TEXT_CHARS] if text else text
 
 
 def _position(exc: psycopg.Error, statement: Statement | None) -> int | None:
