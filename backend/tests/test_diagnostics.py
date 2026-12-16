@@ -298,6 +298,14 @@ async def test_constraint_name_equals_the_name_in_the_catalog(sandbox: Sandbox, 
             *("data", "22001", None),
             id="text-too-long",
         ),
+        # These two codes are not listed one by one in SPEC §5.3; only their class is.
+        pytest.param("SELECT 'a' ~ '('", "data", "2201B", None, id="bad-regex-by-class"),
+        pytest.param(
+            "CREATE TABLE t (a text); CREATE INDEX ON t (a);"
+            "INSERT INTO t SELECT string_agg(md5(i::text), '') FROM generate_series(1, 500) i",
+            *("limit", "54000", None),
+            id="oversized-index-row-by-class",
+        ),
         pytest.param(
             "SELECT * FROM app.sandbox_sessions",
             *("permission", "42501", "app.sandbox_sessions"),
