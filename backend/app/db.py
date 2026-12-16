@@ -9,8 +9,11 @@ import hmac
 import re
 from uuid import UUID
 
+import psycopg
 from psycopg import AsyncConnection
+from psycopg.adapt import AdaptersMap
 from psycopg.rows import TupleRow
+from psycopg.types.string import TextLoader
 from psycopg_pool import AsyncConnectionPool
 
 from app.config import Settings
@@ -24,6 +27,25 @@ SCHEMA_NAME = re.compile(r"sandbox_[0-9a-f]{32}")
 # 2 s wait in drop_session.
 ADMIN_LOCK_TIMEOUT_MS = 5000
 ADMIN_STATEMENT_TIMEOUT_MS = 30000
+
+
+# Result types that have a JSON equivalent. Everything else stays PostgreSQL text.
+NATIVE_RESULT_TYPES = {"bool", "int2", "int4", "int8", "float4", "float8"}
+
+
+def _text_result_adapters() -> AdaptersMap:
+    """Load results as PostgreSQL prints them. Python objects would lose information
+    (`str([1, None])` is not `{1,NULL}`) or fail outright (`'infinity'::date`)."""
+    adapters = AdaptersMap(psycopg.adapters)
+    for info in psycopg.adapters.types:
+        if info.name not in NATIVE_RESULT_TYPES:
+            adapters.register_loader(info.oid, TextLoader)
+        if info.array_oid:
+            adapters.register_loader(info.array_oid, TextLoader)
+    return adapters
+
+
+RESULT_ADAPTERS = _text_result_adapters()
 
 
 def create_admin_pool(settings: Settings) -> AdminPool:
@@ -86,4 +108,5 @@ async def connect_runner(settings: Settings, session_id: UUID) -> AsyncConnectio
         settings.conninfo(role_name(session_id), role_password(settings, session_id)),
         autocommit=False,
         options=runner_options(settings, session_id),
+        context=RESULT_ADAPTERS,
     )

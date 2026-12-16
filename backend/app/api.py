@@ -10,10 +10,18 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
-from app import sessions
+from app import executor, sessions
 from app.config import Settings
 from app.db import AdminPool
-from app.models import ApiError, HealthResponse, SchemaTree, SessionInfo
+from app.executor import RunLimiter
+from app.models import (
+    ApiError,
+    ExecuteRequest,
+    ExecuteResponse,
+    HealthResponse,
+    SchemaTree,
+    SessionInfo,
+)
 from app.sessions import Session, SessionLimitReached, SessionNotFound
 
 logger = logging.getLogger(__name__)
@@ -31,8 +39,13 @@ def get_settings(request: Request) -> Settings:
     return cast(Settings, request.app.state.settings)
 
 
+def get_limiter(request: Request) -> RunLimiter:
+    return cast(RunLimiter, request.app.state.limiter)
+
+
 Pool = Annotated[AdminPool, Depends(get_pool)]
 AppSettings = Annotated[Settings, Depends(get_settings)]
+Limiter = Annotated[RunLimiter, Depends(get_limiter)]
 
 NOT_FOUND: dict[int | str, dict[str, Any]] = {404: {"model": ApiError}}
 
@@ -69,6 +82,16 @@ async def delete_session(session_id: UUID, pool: Pool) -> None:
 async def reset_session(session_id: UUID, pool: Pool, settings: AppSettings) -> SchemaTree:
     await sessions.reset_session(pool, session_id, settings)
     return SchemaTree(tables=[])  # a reset sandbox is always empty
+
+
+@router.post("/sessions/{session_id}/execute", responses={**NOT_FOUND, 413: {"model": ApiError}})
+async def execute(
+    session_id: UUID, body: ExecuteRequest, pool: Pool, settings: AppSettings, limiter: Limiter
+) -> ExecuteResponse:
+    if len(body.sql) > settings.max_sql_chars:
+        raise HTTPException(413, f"SQL is longer than {settings.max_sql_chars} characters.")
+    await sessions.touch_session(pool, session_id, settings)
+    return await executor.run_sql(pool, settings, limiter, session_id, body.sql)
 
 
 HTTP_ERROR_CODES = {

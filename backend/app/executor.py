@@ -1,0 +1,295 @@
+"""Run user SQL in its sandbox: one short-lived connection and one transaction per run
+(SPEC.md §4, §6.4, §7)."""
+
+import asyncio
+import logging
+import math
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from time import perf_counter
+from uuid import UUID
+from weakref import WeakValueDictionary
+
+import psycopg
+from psycopg import AsyncConnection, sql
+from psycopg.pq.abc import PGresult
+from psycopg.rows import TupleRow
+
+from app import sessions
+from app.config import Settings
+from app.db import AdminPool, connect_runner, schema_name
+from app.models import CellValue, ExecuteResponse, ResultColumn, SqlError, StatementResult
+from app.validation import SqlRejected, Statement, prepare
+
+logger = logging.getLogger(__name__)
+
+STREAM_CHUNK_ROWS = 200
+MAX_SAFE_INTEGER = 2**53 - 1  # larger integers lose digits in JavaScript
+
+
+class RunLimiter:
+    """Caps concurrent runs globally and runs each sandbox's submissions one at a time."""
+
+    def __init__(self, max_concurrent: int) -> None:
+        self._slots = asyncio.Semaphore(max_concurrent)
+        # A sandbox's lock disappears once no run holds or awaits it.
+        self._locks: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
+
+    @asynccontextmanager
+    async def slot(self, session_id: UUID) -> AsyncIterator[None]:
+        lock = self._locks.setdefault(session_id, asyncio.Lock())
+        async with lock, self._slots:  # in this order, so a queued run holds no global slot
+            yield
+
+
+class QuotaExceeded(Exception):
+    """The sandbox would be over a limit after this run."""
+
+
+async def run_sql(
+    pool: AdminPool, settings: Settings, limiter: RunLimiter, session_id: UUID, sql_text: str
+) -> ExecuteResponse:
+    """Validate and run `sql_text`. SQL failures are returned in the response, never raised."""
+    started = perf_counter()
+    results: list[StatementResult] = []
+    error: SqlError | None = None
+    try:
+        statements = prepare(sql_text, settings)
+    except SqlRejected as rejected:
+        statements, error = [], rejected.error
+
+    if statements:
+        async with limiter.slot(session_id):
+            conn = await _connect(pool, settings, session_id)
+            try:
+                results, error = await _run(conn, pool, settings, session_id, statements)
+            finally:
+                await conn.close()
+
+    return ExecuteResponse(
+        results=results,
+        error=error,
+        committed=bool(statements) and error is None,
+        duration_ms=_elapsed_ms(started),
+    )
+
+
+async def _connect(
+    pool: AdminPool, settings: Settings, session_id: UUID
+) -> AsyncConnection[TupleRow]:
+    try:
+        return await connect_runner(settings, session_id)
+    except psycopg.OperationalError:
+        # The session may have been dropped while this run was queued.
+        await sessions.get_session(pool, session_id)
+        raise
+
+
+async def _run(
+    conn: AsyncConnection[TupleRow],
+    pool: AdminPool,
+    settings: Settings,
+    session_id: UUID,
+    statements: list[Statement],
+) -> tuple[list[StatementResult], SqlError | None]:
+    """Run all statements and commit, or roll everything back and say why."""
+    backend_pid = conn.info.backend_pid
+    backstop_seconds = settings.backstop_timeout_ms / 1000
+    results: list[StatementResult] = []
+    current: Statement | None = None
+    try:
+        for current in statements:
+            started = perf_counter()
+            try:
+                async with asyncio.timeout(backstop_seconds):
+                    results.append(await _execute(conn, settings, current))
+            except (psycopg.Error, TimeoutError):
+                results.append(_result(current, "error", started))
+                raise
+        current = None  # from here on, no single statement is to blame
+        async with asyncio.timeout(backstop_seconds):
+            await _check_quota(conn, settings, session_id)
+            await conn.commit()
+        return results, None
+    except TimeoutError:
+        async with pool.connection() as admin:
+            await admin.execute("SELECT pg_cancel_backend(%s)", (backend_pid,))
+        error = SqlError(category="timeout", message="The statement took too long and was stopped.")
+    except QuotaExceeded as exc:
+        error = SqlError(category="limit", message=str(exc))
+    except psycopg.Error as exc:
+        error = _database_error(exc)
+
+    await _roll_back(conn, settings, session_id)
+    for result in results:
+        if result.status == "ok":
+            result.status = "rolled_back"
+    if current:
+        error.statement_index = current.index
+        error.statement_range = current.range
+    return results, error
+
+
+# ---------------------------------------------------------------- one statement
+
+
+async def _execute(
+    conn: AsyncConnection[TupleRow], settings: Settings, statement: Statement
+) -> StatementResult:
+    started = perf_counter()
+    result = _result(statement, "ok", started)
+    cur = conn.cursor()
+    query = statement.text.encode()  # no parameters are passed, so `%` is just a character
+
+    if not statement.returns_rows:
+        await cur.execute(query)
+        result.command_tag = cur.statusmessage
+        result.row_count = cur.rowcount if cur.rowcount >= 0 else None
+    else:
+        # Streaming keeps memory flat: rows over the cap are counted, then thrown away.
+        total = 0
+        async for row in cur.stream(query, size=STREAM_CHUNK_ROWS):
+            total += 1
+            if total <= settings.max_result_rows:
+                result.rows.append([_cell(value, settings.max_cell_chars) for value in row])
+        # psycopg drops the headers of an empty stream; describing does not run the query again.
+        header = cur.pgresult if total else _describe(conn, query)
+        result.columns = await _columns(conn, header)
+        result.truncated = total > settings.max_result_rows
+        result.row_count = None if statement.statement_type == "EXPLAIN" else total
+        result.command_tag = _command_tag(statement.statement_type, total)
+
+    result.duration_ms = _elapsed_ms(started)
+    return result
+
+
+def _result(statement: Statement, status: str, started: float) -> StatementResult:
+    return StatementResult.model_validate(
+        {
+            "index": statement.index,
+            "range": statement.range,
+            "statement_type": statement.statement_type,
+            "status": status,
+            "duration_ms": _elapsed_ms(started),
+        }
+    )
+
+
+def _command_tag(statement_type: str, rows: int) -> str:
+    """psycopg does not expose the command tag of a streamed result, so rebuild it."""
+    match statement_type:
+        case "EXPLAIN":
+            return "EXPLAIN"
+        case "INSERT":
+            return f"INSERT 0 {rows}"
+        case _:
+            return f"{statement_type} {rows}"
+
+
+def _describe(conn: AsyncConnection[TupleRow], query: bytes) -> PGresult:
+    conn.pgconn.prepare(b"", query)
+    return conn.pgconn.describe_prepared(b"")
+
+
+async def _columns(conn: AsyncConnection[TupleRow], header: PGresult | None) -> list[ResultColumn]:
+    if header is None or header.nfields == 0:
+        return []
+    # format_type gives the names the schema tree uses, and knows the sandbox's own types.
+    calls = sql.SQL(", ").join(
+        sql.SQL("format_type({}, {})").format(header.ftype(i), header.fmod(i))
+        for i in range(header.nfields)
+    )
+    names = await (await conn.execute(sql.SQL("SELECT {}").format(calls))).fetchone()
+    assert names is not None
+    return [
+        ResultColumn(name=(header.fname(i) or b"").decode(), type_name=name)
+        for i, name in enumerate(names)
+    ]
+
+
+def _cell(value: object, max_chars: int) -> CellValue:
+    match value:
+        case None | bool():
+            return value
+        case int():
+            return value if abs(value) <= MAX_SAFE_INTEGER else str(value)
+        case float():
+            if math.isfinite(value):
+                return value
+            return "NaN" if math.isnan(value) else "Infinity" if value > 0 else "-Infinity"
+        case _:
+            return str(value)[:max_chars]
+
+
+# ---------------------------------------------------------------- quota and rollback
+
+
+async def _usage(conn: AsyncConnection[TupleRow], session_id: UUID) -> tuple[int, int]:
+    """Bytes stored (with indexes and TOAST) and number of tables in the sandbox."""
+    cur = await conn.execute(
+        """
+        SELECT coalesce(sum(pg_total_relation_size(oid)) FILTER (WHERE relkind <> 'p'), 0)::int8,
+               count(*) FILTER (WHERE relkind <> 'S')
+        FROM pg_class
+        WHERE relnamespace = %s::regnamespace AND relkind IN ('r', 'p', 'm', 'S')
+        """,
+        (schema_name(session_id),),
+    )
+    row = await cur.fetchone()
+    assert row is not None
+    return row[0], row[1]
+
+
+async def _check_quota(
+    conn: AsyncConnection[TupleRow], settings: Settings, session_id: UUID
+) -> None:
+    size, tables = await _usage(conn, session_id)
+    if size > settings.schema_quota_bytes:
+        megabytes = settings.schema_quota_bytes / 1024 / 1024
+        raise QuotaExceeded(f"The sandbox can store at most {megabytes:g} MB.")
+    if tables > settings.max_tables:
+        raise QuotaExceeded(f"The sandbox can have at most {settings.max_tables} tables.")
+
+
+async def _roll_back(conn: AsyncConnection[TupleRow], settings: Settings, session_id: UUID) -> None:
+    """Roll back, then free the space the failed run left behind.
+
+    PostgreSQL does not shrink files on ROLLBACK, so a big failed insert would keep the sandbox
+    over its quota and every later run would be refused. Only VACUUM FULL also shrinks indexes.
+    """
+    try:
+        async with asyncio.timeout(settings.backstop_timeout_ms / 1000):
+            await conn.rollback()
+            await conn.set_autocommit(True)
+            size, _ = await _usage(conn, session_id)
+            if size <= settings.schema_quota_bytes:
+                return
+            cur = await conn.execute(
+                "SELECT relname FROM pg_class "
+                "WHERE relnamespace = %s::regnamespace AND relkind IN ('r', 'm')",
+                (schema_name(session_id),),
+            )
+            for (table,) in await cur.fetchall():
+                name = sql.Identifier(schema_name(session_id), table)
+                await conn.execute(sql.SQL("VACUUM (FULL) {}").format(name))
+    except (psycopg.Error, TimeoutError) as exc:
+        # E.g. the session was dropped mid-run. Closing the connection rolls back anyway.
+        logger.warning("cleanup after a failed run did not finish: %s", type(exc).__name__)
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def _database_error(exc: psycopg.Error) -> SqlError:
+    """Basic mapping; Phase 3 adds the full category table and exact positions (SPEC.md §5.3)."""
+    return SqlError(
+        category="timeout" if exc.sqlstate == "57014" else "other",
+        sqlstate=exc.sqlstate,
+        message=exc.diag.message_primary or str(exc),
+        detail=exc.diag.message_detail,
+        hint=exc.diag.message_hint,
+    )
+
+
+def _elapsed_ms(started: float) -> float:
+    return round((perf_counter() - started) * 1000, 2)

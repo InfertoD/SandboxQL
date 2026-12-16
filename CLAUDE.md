@@ -11,6 +11,17 @@ Project-specific rules:
 - Use **only** the dependencies listed in `SPEC.md` §9. Any new library needs the user's explicit approval first.
 - Never run user SQL on admin connections, and never weaken the security model in `SPEC.md` §6 without approval.
 
+## Development workflow: TDD (mandatory)
+
+Every phase or feature follows this order:
+
+1. **Write the tests first**, for every case in scope: happy path, edge cases and error handling. Tests must be readable and use as few mocks as possible; run against the real PostgreSQL.
+2. **Run them and see them fail** for the right reason. A new test that already passes proves nothing: fix it. Commit the failing tests on the feature branch.
+3. **Explain to the user why each case is tested.**
+4. **Run the `researcher` agent** (`agents/researcher.md`) before writing code.
+5. **Implement** until all tests pass. Do not weaken a test to make it pass; if a test is wrong, say so and explain.
+6. **Run the `documenter` agent** (`agents/documenter.md`) once the feature is verified. It never edits `SPEC.md` or `PLAN.md`.
+
 The Git workflow rules below are mandatory.
 
 ---
