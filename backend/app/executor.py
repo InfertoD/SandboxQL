@@ -106,6 +106,10 @@ async def _run(
             except (psycopg.Error, TimeoutError):
                 results.append(_result(current, "error", started))
                 raise
+            # After every statement, whatever its type: writes also hide in `WITH ... SELECT` and
+            # EXPLAIN ANALYZE, and disk filled during the run stays used until the rollback.
+            async with asyncio.timeout(backstop_seconds):
+                await _check_storage(conn, settings, session_id)
         current = None  # from here on, no single statement is to blame
         async with asyncio.timeout(backstop_seconds):
             await _check_quota(conn, settings, session_id)
@@ -247,13 +251,22 @@ async def _usage(conn: AsyncConnection[TupleRow], session_id: UUID) -> tuple[int
     return row[0], row[1]
 
 
-async def _check_quota(
+async def _check_storage(
     conn: AsyncConnection[TupleRow], settings: Settings, session_id: UUID
-) -> None:
+) -> int:
+    """Raise if the sandbox stores too much. Returns its number of tables."""
     size, tables = await _usage(conn, session_id)
     if size > settings.schema_quota_bytes:
         megabytes = settings.schema_quota_bytes / 1024 / 1024
         raise QuotaExceeded(f"The sandbox can store at most {megabytes:g} MB.")
+    return tables
+
+
+async def _check_quota(
+    conn: AsyncConnection[TupleRow], settings: Settings, session_id: UUID
+) -> None:
+    """The final check. The table limit applies only here, so a run may exceed it for a moment."""
+    tables = await _check_storage(conn, settings, session_id)
     if tables > settings.max_tables:
         raise QuotaExceeded(f"The sandbox can have at most {settings.max_tables} tables.")
 
