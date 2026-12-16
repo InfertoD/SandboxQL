@@ -611,8 +611,8 @@ async def test_dropping_the_session_while_its_run_is_queued_is_session_not_found
         await queued
 
 
-async def test_reset_at_any_moment_of_a_run_never_crashes_either(
-    sandbox: Sandbox, admin_conn: psycopg.Connection
+async def test_reset_at_any_moment_of_a_run_stops_it_and_empties_the_sandbox(
+    sandbox: Sandbox,
 ) -> None:
     """The short delays hit a run that is still connecting. If the reset missed it, the run would
     go on for several seconds and the reset would wait for all of it."""
@@ -629,7 +629,8 @@ async def test_reset_at_any_moment_of_a_run_never_crashes_either(
             )
             response = await run
 
-        assert response.committed == (response.error is None)
+        assert response.error is not None, f"no error for a reset after {delay} s"
+        assert await sandbox.scalar("SELECT to_regclass('t')") is None
 
 
 async def test_run_whose_login_is_cut_off_by_a_reset_is_reported_not_raised(
