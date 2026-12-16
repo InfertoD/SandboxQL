@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from psycopg import sql as pgsql
 
 from app import executor, sessions
 from app.config import Settings
@@ -631,8 +632,10 @@ async def test_dropping_the_session_while_its_run_is_queued_is_session_not_found
 async def test_reset_at_any_moment_of_a_run_never_crashes_either(
     sandbox: Sandbox, admin_conn: psycopg.Connection
 ) -> None:
-    """The short delays hit a run that is still connecting, when it has nothing to roll back."""
-    sql = "CREATE TABLE t (id int);" + "SELECT count(*) FROM generate_series(1, 300000);" * 20
+    """The short delays hit a run that is still connecting. If the reset missed it, the run would
+    go on for several seconds and the reset would wait for all of it."""
+    slow = "SELECT count(*) FROM generate_series(1, 2500) a, generate_series(1, 2500) b;"
+    sql = "CREATE TABLE t (id int);" + slow * 49
 
     for delay in [0, 0.002, 0.005, 0.01, 0.015, 0.02, 0.03, 0.05, 0.1]:
         run = asyncio.create_task(sandbox.run(sql))
@@ -645,6 +648,27 @@ async def test_reset_at_any_moment_of_a_run_never_crashes_either(
             response = await run
 
         assert response.committed == (response.error is None)
+
+
+async def test_run_whose_login_is_cut_off_by_a_reset_is_reported_not_raised(
+    sandbox: Sandbox, admin_conn: psycopg.Connection
+) -> None:
+    """A reset can end a connection in the middle of logging in. That moment is too short to hit
+    reliably, so refusing the login stands in for it."""
+    role = pgsql.Identifier(role_name(sandbox.settings, sandbox.id))
+
+    async def refuse_login() -> None:
+        admin_conn.execute(pgsql.SQL("ALTER ROLE {} NOLOGIN").format(role))
+
+    run = asyncio.create_task(sandbox.run("SELECT 1"))
+    await asyncio.sleep(0)  # the run starts connecting
+    async with sandbox.limiter.reset(sandbox.id, refuse_login):
+        response = await run
+
+    assert response.results == []
+    assert response.error is not None
+    assert "reset" in response.error.message
+    assert not response.committed
 
 
 async def test_reset_does_not_wait_for_a_run_that_has_no_slot_yet(sandbox: Sandbox) -> None:

@@ -4,7 +4,7 @@
 import asyncio
 import logging
 import math
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from time import perf_counter
 from uuid import UUID
@@ -27,19 +27,59 @@ STREAM_CHUNK_ROWS = 200
 MAX_SAFE_INTEGER = 2**53 - 1  # larger integers lose digits in JavaScript
 
 
+class SandboxRuns:
+    """Who may use one sandbox right now."""
+
+    def __init__(self) -> None:
+        self.queue = asyncio.Lock()  # lets one run at a time through; the others wait here
+        self.in_use = asyncio.Lock()  # held by that run while it is connected, or by a reset
+        self.resets = 0  # resets waiting or in progress
+        self.no_resets = asyncio.Event()  # set while `resets` is 0
+        self.no_resets.set()
+
+
 class RunLimiter:
-    """Caps concurrent runs globally and runs each sandbox's submissions one at a time."""
+    """Caps concurrent runs globally and runs each sandbox's submissions one at a time.
+    A reset goes ahead of queued runs."""
 
     def __init__(self, max_concurrent: int) -> None:
         self._slots = asyncio.Semaphore(max_concurrent)
-        # A sandbox's lock disappears once no run holds or awaits it.
-        self._locks: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
+        # An entry disappears once no run or reset uses it.
+        self._sandboxes: WeakValueDictionary[UUID, SandboxRuns] = WeakValueDictionary()
+
+    def _sandbox(self, session_id: UUID) -> SandboxRuns:
+        return self._sandboxes.setdefault(session_id, SandboxRuns())
 
     @asynccontextmanager
-    async def slot(self, session_id: UUID) -> AsyncIterator[None]:
-        lock = self._locks.setdefault(session_id, asyncio.Lock())
-        async with lock, self._slots:  # in this order, so a queued run holds no global slot
-            yield
+    async def slot(self, session_id: UUID) -> AsyncIterator[SandboxRuns]:
+        sandbox = self._sandbox(session_id)
+        # In this order, so a queued run holds no global slot, and a run that still waits for a
+        # slot does not hold up a reset.
+        async with sandbox.queue, self._slots:
+            await sandbox.no_resets.wait()
+            async with sandbox.in_use:
+                yield sandbox
+
+    @asynccontextmanager
+    async def reset(
+        self, session_id: UUID, stop_active_run: Callable[[], Awaitable[None]]
+    ) -> AsyncIterator[None]:
+        """Stop the active run, then keep new ones out of the sandbox.
+
+        Stopping once is enough: a run that is still connecting, and so cannot be stopped from
+        the database yet, sees `resets` as soon as it is connected and gives up.
+        """
+        sandbox = self._sandbox(session_id)
+        sandbox.resets += 1
+        sandbox.no_resets.clear()
+        try:
+            await stop_active_run()
+            async with sandbox.in_use:
+                yield
+        finally:
+            sandbox.resets -= 1
+            if sandbox.resets == 0:
+                sandbox.no_resets.set()
 
 
 class QuotaExceeded(Exception):
@@ -59,12 +99,15 @@ async def run_sql(
         statements, error = [], rejected.error
 
     if statements:
-        async with limiter.slot(session_id):
-            conn = await _connect(pool, settings, session_id)
-            try:
-                results, error = await _run(conn, pool, settings, session_id, statements)
-            finally:
-                await conn.close()
+        async with limiter.slot(session_id) as sandbox:
+            conn = await _connect(pool, settings, session_id, sandbox)
+            if conn is None:
+                error = SqlError(category="other", message="The sandbox was reset during the run.")
+            else:
+                try:
+                    results, error = await _run(conn, pool, settings, session_id, statements)
+                finally:
+                    await conn.close()
 
     return ExecuteResponse(
         results=results,
@@ -74,15 +117,35 @@ async def run_sql(
     )
 
 
+async def reset_sandbox(
+    pool: AdminPool, settings: Settings, limiter: RunLimiter, session_id: UUID
+) -> None:
+    """Empty the sandbox. Its active run is stopped, since DROP SCHEMA would wait for the run's
+    locks; queued runs continue afterwards, in the empty sandbox."""
+
+    async def stop_active_run() -> None:
+        await sessions.end_connections(pool, session_id, settings)
+
+    async with limiter.reset(session_id, stop_active_run):
+        await sessions.reset_session(pool, session_id, settings)
+
+
 async def _connect(
-    pool: AdminPool, settings: Settings, session_id: UUID
-) -> AsyncConnection[TupleRow]:
+    pool: AdminPool, settings: Settings, session_id: UUID, sandbox: SandboxRuns
+) -> AsyncConnection[TupleRow] | None:
+    """Open the runner connection, or return None if a reset is waiting for this run to end."""
     try:
-        return await connect_runner(settings, session_id)
+        conn = await connect_runner(settings, session_id)
     except psycopg.OperationalError:
+        if sandbox.resets:  # the reset ended the connection while it was being set up
+            return None
         # The session may have been dropped while this run was queued.
         await sessions.get_session(pool, session_id)
         raise
+    if sandbox.resets:
+        await conn.close()
+        return None
+    return conn
 
 
 async def _run(

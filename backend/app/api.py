@@ -79,8 +79,10 @@ async def delete_session(session_id: UUID, pool: Pool, settings: AppSettings) ->
 
 
 @router.post("/sessions/{session_id}/reset", responses=NOT_FOUND)
-async def reset_session(session_id: UUID, pool: Pool, settings: AppSettings) -> SchemaTree:
-    await sessions.reset_session(pool, session_id, settings)
+async def reset_session(
+    session_id: UUID, pool: Pool, settings: AppSettings, limiter: Limiter
+) -> SchemaTree:
+    await executor.reset_sandbox(pool, settings, limiter, session_id)
     return SchemaTree(tables=[])  # a reset sandbox is always empty
 
 

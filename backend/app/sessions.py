@@ -122,6 +122,12 @@ async def reset_session(pool: AdminPool, session_id: UUID, settings: Settings) -
         return session
 
 
+async def end_connections(pool: AdminPool, session_id: UUID, settings: Settings) -> None:
+    """Stop whatever runs as the session's role; its transactions roll back."""
+    async with pool.connection() as conn:
+        await _end_connections(conn, role_name(settings, session_id))
+
+
 async def drop_session(pool: AdminPool, session_id: UUID, settings: Settings) -> None:
     """Drop a session immediately, whether or not it has already expired."""
     async with pool.connection() as conn:
@@ -221,6 +227,13 @@ async def _touch(conn: AsyncConnection[TupleRow], session_id: UUID, settings: Se
     )
 
 
+async def _end_connections(conn: AsyncConnection[TupleRow], role: str) -> None:
+    """Waits up to 2 s for each connection to exit, so that its locks are gone."""
+    await conn.execute(
+        "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat_activity WHERE usename = %s", (role,)
+    )
+
+
 async def _drop_sandbox(conn: AsyncConnection[TupleRow], key: str, session_id: UUID | None) -> None:
     """Remove everything that belongs to one sandbox. Safe to call on partial leftovers.
     Orphans have no session row, so no `session_id` either."""
@@ -232,12 +245,9 @@ async def _drop_sandbox(conn: AsyncConnection[TupleRow], key: str, session_id: U
     cur = await conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role_str,))
     role_exists = await cur.fetchone() is not None
     if role_exists:
-        # Block new logins first, then end existing ones (waiting up to 2 s for each to exit).
+        # Block new logins first, then end existing connections.
         await conn.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(role))
-        await conn.execute(
-            "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat_activity WHERE usename = %s",
-            (role_str,),
-        )
+        await _end_connections(conn, role_str)
 
     async with conn.transaction():
         await conn.execute(
