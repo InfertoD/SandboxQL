@@ -87,8 +87,8 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 
 ## 3. Current Development Status
 
-- **State:** stable. Phases 0-3, the Phase 2 and 3 review fixes, and the SPEC and PLAN syncs are complete and merged into local `main`.
-- **Branch:** `main`. `origin/main` is at `ec8b215` (the SPEC sync). The PLAN sync (branch `docs/plan-sync`, merged with `--no-ff`) is **not pushed**.
+- **State:** stable. Phases 0-3, the Phase 2 and 3 review fixes, and the SPEC and PLAN syncs are complete, merged into `main` and pushed to `origin/main`.
+- **Branch:** `main`. `origin/main` is up to date.
 - **Last completed task:** `PLAN.md` P0-P3 synced with the code (user-approved edit), and the documenter rule aligned in `CLAUDE.md` and `.claude/agents/documenter.md`: it edits `SPEC.md` or `PLAN.md` only with the user's explicit approval. Before that, `SPEC.md` was synced with the code (user-approved edit): sandbox naming `sb_<key>`/`sandbox_<key>`, extra revokes and runner startup options (§6.2), denylist (§6.3), per-statement storage check (§4, §7, §10), error text limit (§5.2, §7), more limits in §7 (`lock_timeout`, idle-in-transaction timeout, role connection limit). The agent definitions in `.claude/agents` (`researcher`, `documenter`) are now tracked in Git.
 - **Stability:** 390 tests passed at the last code change (docs-only branch since); `ruff check`, `ruff format --check` and `mypy --strict` clean.
 
