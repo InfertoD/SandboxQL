@@ -63,6 +63,30 @@ def test_sql_errors_are_200_with_an_error_body(client: TestClient, url: str, sql
     assert response.json()["committed"] is False
 
 
+def test_constraint_violation_reaches_the_client_with_every_field(
+    client: TestClient, url: str
+) -> None:
+    client.post(url, json={"sql": "CREATE TABLE books (price int CHECK (price > 0))"})
+
+    response = client.post(url, json={"sql": "SELECT '😀'; INSERT INTO books VALUES (-5)"})
+
+    assert response.status_code == 200
+    assert response.json()["error"] == {
+        "category": "constraint",
+        "constraint_type": "check",
+        "sqlstate": "23514",
+        "message": 'new row for relation "books" violates check constraint "books_price_check"',
+        "detail": "Failing row contains (-5).",
+        "hint": None,
+        "table_name": "books",
+        "column_name": None,
+        "constraint_name": "books_price_check",
+        "statement_index": 1,
+        "statement_range": {"start": 13, "end": 42},  # the emoji counts as two
+        "position": None,
+    }
+
+
 def test_sql_length_limit_is_inclusive(client: TestClient, url: str) -> None:
     at_limit = "SELECT 1".ljust(20_000)
 
