@@ -1,6 +1,6 @@
 # SandboxQL — Progress
 
-_Last updated: 2026-12-16_
+_Last updated: 2026-12-17_
 
 ## 1. Project Overview
 
@@ -73,35 +73,23 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
   - **Storage quota** is checked after every statement (`_check_storage`); a breach stops the run and is blamed on that statement (`statement_index`). The table limit is still checked only at commit; the final check stays.
   - **Denylist:** `ColumnRef` names after the first field are checked (`x.pg_sleep`), and `pg_notify` is denied. `pg_sleep*` and `pg_notify` are revoked from `PUBLIC`.
   - Tests: 335 in total, all passing.
+- **Phase 3: constraint diagnostics** (`PLAN.md` P3, branch `feature/constraint-diagnostics`, merged into `main`)
+  - `diagnostics.py`: `from_psycopg(exc, statement)` turns a psycopg error into a `SqlError`. Lookup tables `CONSTRAINT_TYPES` and `CATEGORIES` (exact SQLSTATE), then `CLASS_CATEGORIES` (class 22 -> data, 53/54 -> limit), otherwise `other`. Fills `table`, `column` and `constraint` names. `schema_name` is deliberately not exposed.
+  - `_position` converts PostgreSQL's 1-based character index within one statement to a UTF-16 offset in the whole text.
+  - Replaced `_database_error` in `executor.py`; `executor._run` still attaches `statement_index`/range for every kind of error.
+  - `forbidden` and `limit` errors raised by our own code stay in `validation.py`/`executor.py` (see §7).
+  - Tests: 381 in total, all passing (`tests/test_diagnostics.py`: 45 cases, plus 1 in `test_api_execute.py`). `ruff check`, `ruff format --check` and `mypy --strict` clean.
 
 ## 3. Current Development Status
 
-- **State:** under development. Phases 0-2 and the Phase 2 review fixes are complete and merged. Phase 3 (constraint diagnostics) is in progress: only the failing tests exist, no application code.
-- **Branch:** `feature/constraint-diagnostics`, created from `main` at `da8e498`. Not merged, not pushed. Latest commit `d28e8a0`. Phase 2 and its fixes are not pushed to `origin` either.
-- **Last completed task:** Phase 2 review fixes (on `main`).
-- **Stability:** `main` is stable (335 passed). The feature branch is intentionally red: 46 failed (all new tests, expected), 335 passed. `ruff check`, `ruff format --check` and `mypy --strict` are clean.
+- **State:** stable. Phases 0-3 and the Phase 2 review fixes are complete and merged into local `main`.
+- **Branch:** `main` (Phase 3 merged with `--no-ff`; the feature branch commits are `a1674ee`, `d28e8a0`, `2875485`, `511e9b4`). `origin/main` is at `da8e498` (the Phase 2 review-fixes merge), so Phases 0-2 are pushed; Phase 3 is **not pushed**.
+- **Last completed task:** Phase 3, constraint diagnostics.
+- **Stability:** 381 tests passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
 
 ## 4. Current Task
 
-**Phase 3: constraint diagnostics** (`PLAN.md` P3), branch `feature/constraint-diagnostics`.
-
-- **Done (2 commits):**
-  - `a1674ee` `refactor(tests)`: the `Sandbox` helper and `sandbox` fixture moved from `tests/test_executor.py` to `tests/conftest.py`.
-  - `d28e8a0` `test(back)`: new `backend/tests/test_diagnostics.py` (45 cases) and 1 test in `backend/tests/test_api_execute.py`.
-  - The tests were checked as satisfiable with a throwaway mapping in a container copy (381 passed). That code was discarded; nothing of it is in the repo.
-- **Stopping point:** WAITING FOR THE USER'S APPROVAL to write the main code. Do not start implementing before it.
-- **Remaining:**
-  1. New `backend/app/diagnostics.py`: psycopg error -> `SqlError`. Category and `constraint_type` by SQLSTATE, with a class fallback for 22, 53 and 54; table, column and constraint names; `position`.
-  2. Replace `_database_error` in `backend/app/executor.py` with it.
-  3. Verify (pytest, ruff, mypy), run the `documenter`, merge `--no-ff` into `main`.
-- **PostgreSQL 16 facts the tests rely on:**
-  - NOT NULL violations have no constraint name, only the column.
-  - Deleting a referenced parent row reports the CHILD table (the one owning the FK).
-  - A row with no matching partition is 23514 with no constraint name.
-  - `temp_file_limit` exceeded is 53400 (category `limit`).
-  - A violated unique index without a constraint reports the index name as `constraint_name`.
-  - A deferred constraint failing at COMMIT has no statement and no position.
-  - `diag.statement_position` is a 1-based character index within the statement.
+No active task: waiting for the next task, **Phase 4: schema introspection** (`PLAN.md` P4).
 
 ## 5. Known Issues & Limitations
 
@@ -120,7 +108,6 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 - **Disk used by tables dropped within the same run is invisible to the quota until the run ends:** repeated CREATE/INSERT/DROP TABLE in one run can use more disk for a moment than the quota allows (measured: three 8 MB rounds took the database from 7 to 34 MB). A single statement can also write for up to its 2 s timeout. Phase 5.
 - **A session role can still change its own password** (`ALTER ROLE CURRENT_USER PASSWORD 'x'`), which would lock that session out of its own role. PostgreSQL gives a non-superuser setup no way to forbid it. The Phase 2 validator covers it: `AlterRoleStmt` is not on the allowlist. Other self-set role settings (e.g. `work_mem`) also persist until the next reset; runner startup options pin only the four limits.
 - **Concurrent drops of the same sandbox can race.** This happens if the reaper and `DELETE /api/sessions/{id}` hit the same sandbox at the same moment. The loser can fail on `DROP OWNED BY` for a role that no longer exists: the reaper logs it, while the API would return a 500. It's rare and nothing leaks, since the next reaper tick cleans up. Fix it in Phase 5 hardening, for example by locking the session row (`SELECT … FOR UPDATE`) in `_drop_sandbox`. Not with an advisory lock: the advisory lock functions are revoked from `PUBLIC`, including `sandbox_admin`.
-- **Basic error categories (until Phase 3 is merged).** On `main` only `timeout`, `limit`, `forbidden` and `syntax` are set. Every other database error is `other`, with sqlstate, message, detail and hint. Constraint fields and `position` for database errors are Phase 3 (in progress, tests only).
 - **`ExecuteResponse.schema` is always null** until Phase 4.
 - **Memory and response size.** A single huge cell (e.g. `repeat('x', 500000000)`) is loaded into backend memory before being cut to 1000 characters, and there is no cap on total response size (wide rows x 500 rows x 50 statements). Database error messages have no length cap either: an error can quote a huge value (e.g. `repeat('x', 1000000)::int`). That last point is reasoned, not measured. Phase 5.
 - **No whole-run time limit**, only per statement: 50 statements can hold one of the 8 run slots for about 100 s. Phase 5.
@@ -131,8 +118,8 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 
 ## 6. Next Steps
 
-1. **Phase 3: constraint diagnostics** (`PLAN.md` P3), on branch `feature/constraint-diagnostics`. Tests are written and red (see §4). Get the user's approval, then implement `backend/app/diagnostics.py` and replace `_database_error` in `executor.py` until all 381 tests pass. Do not weaken tests; if one is wrong, say so. Then run the `documenter` and merge `--no-ff`.
-2. Phases 4 -> 5 (introspection, hardening), then 6 -> 9 (frontend, CI, deployment).
+1. **Phase 4: schema introspection** (`PLAN.md` P4), on a new branch `feature/schema-introspection` from `main`. Tests first (real PostgreSQL), run the `researcher`, then implement; fills `ExecuteResponse.schema` and the `SchemaTree` models. Then run the `documenter` and merge `--no-ff`.
+2. Phase 5 (hardening), then 6 -> 9 (frontend, CI, deployment).
 
 ## 7. Important Technical Decisions
 
@@ -160,6 +147,15 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 - **Result values are PostgreSQL text** (`RESULT_ADAPTERS` in `db.py`) except bool/int/float. Integers beyond 2^53-1 and non-finite floats are sent as text, since JSON/JavaScript cannot hold them.
 - **Runs in one sandbox are serialized** (role connection limit is 2). A queued run holds no global `RunLimiter` slot.
 - **Quota recovery:** after a failed run over the quota, `VACUUM (FULL)` runs on the runner connection, because ROLLBACK does not shrink files and the sandbox would stay over quota. Plain `VACUUM` does not shrink indexes.
+- **Diagnostics (`diagnostics.py`):** `forbidden` and `limit` errors raised by our own code are still built in `validation.py` and `executor.py`, not in `diagnostics.py` as `PLAN.md` P3 step 3 suggests: they already worked, and `validation.py` importing `diagnostics.py` would be an import cycle (user approved). A storage-check failure right after a statement is blamed on that statement, since `current` is still set.
+- **PostgreSQL 16 error facts** (the tests rely on them):
+  - NOT NULL violations have no constraint name, only the column.
+  - Deleting a referenced parent row reports the CHILD table (the FK owner).
+  - A row with no matching partition is 23514 with no constraint name.
+  - `temp_file_limit` exceeded is 53400 (category `limit`).
+  - A violated unique index without a constraint reports the index name as `constraint_name`.
+  - A deferred constraint failing at COMMIT has no statement and no position.
+  - `diag.statement_position` is a 1-based character index within the statement.
 - **Introspection** reads `pg_catalog` directly, not `information_schema`.
 - **Type safety:** TypeScript types are generated from FastAPI's OpenAPI schema with `openapi-typescript` and never written by hand.
 - **Sessions in code:**
