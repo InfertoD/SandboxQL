@@ -20,7 +20,7 @@ Every phase or feature follows this order:
 3. **Explain to the user why each case is tested.**
 4. **Run the `researcher` agent** (`.claude/agents`) before writing code.
 5. **Implement** until all tests pass. Do not weaken a test to make it pass; if a test is wrong, say so and explain.
-6. **Run the `documenter` agent** (`.claude/agents`) once the feature is verified. It never edits `SPEC.md` or `PLAN.md`.
+6. **Run the `documenter` agent** (`.claude/agents`) once the feature is verified. It edits `SPEC.md` or `PLAN.md` only when the user explicitly approves it for that task.
 
 The Git workflow rules below are mandatory.
 
