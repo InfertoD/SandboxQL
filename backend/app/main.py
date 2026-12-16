@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from app import api, sessions
 from app.config import Settings
 from app.db import create_admin_pool
+from app.executor import RunLimiter
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -21,6 +22,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await pool.open(wait=True, timeout=10)
         app.state.settings = settings
         app.state.pool = pool
+        app.state.limiter = RunLimiter(settings.max_concurrent_runs)
         reaper = asyncio.create_task(sessions.run_reaper(pool, settings.reaper_interval_seconds))
         try:
             yield
