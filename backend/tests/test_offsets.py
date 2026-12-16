@@ -2,6 +2,7 @@
 wrong characters if the two are mixed up (SPEC.md §5.2, TextRange)."""
 
 import pytest
+
 from app.offsets import utf16_offset
 
 

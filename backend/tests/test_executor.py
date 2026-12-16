@@ -10,11 +10,11 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
-from app.executor import RunLimiter
 
 from app import executor, sessions
 from app.config import Settings
 from app.db import AdminPool, role_name, schema_name
+from app.executor import RunLimiter
 from app.models import ExecuteResponse, StatementResult
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("clean_sandboxes")]
@@ -70,7 +70,11 @@ def open_connections(admin_conn: psycopg.Connection, session_id: UUID) -> int:
 
 
 async def test_runs_statements_in_order_and_reports_each(sandbox: Sandbox) -> None:
-    sql = "CREATE TABLE t (id int, name text);\nINSERT INTO t VALUES (1, 'a'), (2, 'b');\nSELECT * FROM t"
+    sql = (
+        "CREATE TABLE t (id int, name text);\n"
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b');\n"
+        "SELECT * FROM t"
+    )
 
     created, inserted, selected = await sandbox.ok(sql)
 
@@ -130,6 +134,16 @@ async def test_no_matching_rows_is_zero_not_null(sandbox: Sandbox) -> None:
     assert [c.name for c in selected.columns] == ["id"]  # headers still show for an empty table
     assert (selected.rows, selected.row_count) == ([], 0)
     assert updated.row_count == 0
+
+
+async def test_finding_headers_of_an_empty_result_does_not_run_it_twice(sandbox: Sandbox) -> None:
+    """`nextval` would show a second execution, because sequences never roll back."""
+    await sandbox.ok("CREATE SEQUENCE s")
+
+    (result,) = await sandbox.ok("SELECT n FROM (SELECT nextval('s') AS n OFFSET 0) x WHERE n < 0")
+
+    assert [(c.name, c.type_name) for c in result.columns] == [("n", "bigint")]
+    assert await sandbox.scalar("SELECT nextval('s')") == 2
 
 
 async def test_select_into_creates_a_table_and_returns_no_rows(sandbox: Sandbox) -> None:
@@ -421,7 +435,7 @@ async def test_space_left_by_a_rolled_back_insert_does_not_lock_the_sandbox(
         await sandbox.run(f"INSERT INTO t SELECT generate_series(1, {rows})", **overrides)
     ).error is not None
 
-    (inserted, count) = await sandbox.ok(
+    _, count = await sandbox.ok(
         "INSERT INTO t VALUES (0); SELECT count(*) FROM t", schema_quota_bytes=1_000_000
     )
 
@@ -489,6 +503,18 @@ async def test_dropping_the_session_during_a_run_is_reported_not_raised(
     response = await run
     assert response.error is not None
     assert not response.committed
+
+
+async def test_dropping_the_session_while_its_run_is_queued_is_session_not_found(
+    sandbox: Sandbox, pool: AdminPool
+) -> None:
+    async with sandbox.limiter.slot(sandbox.id):
+        queued = asyncio.create_task(sandbox.run("SELECT 1"))
+        await asyncio.sleep(0.05)
+        await sessions.drop_session(pool, sandbox.id)
+
+    with pytest.raises(sessions.SessionNotFound):
+        await queued
 
 
 async def is_blocked(limiter: RunLimiter, session_id: UUID) -> bool:

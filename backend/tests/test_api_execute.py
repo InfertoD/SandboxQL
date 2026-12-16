@@ -1,5 +1,6 @@
 """HTTP contract of POST /api/sessions/{id}/execute (SPEC.md §5.1)."""
 
+import json
 from typing import Any
 from uuid import uuid4
 
@@ -48,7 +49,10 @@ def test_successful_run_returns_the_documented_shape(client: TestClient, url: st
     ],
 )
 def test_sql_errors_are_200_with_an_error_body(client: TestClient, url: str, sql: str) -> None:
-    response = client.post(url, json={"sql": sql})
+    # json.dumps escapes every non-ASCII character, as a browser does for a lone surrogate.
+    response = client.post(
+        url, content=json.dumps({"sql": sql}), headers={"Content-Type": "application/json"}
+    )
 
     assert response.status_code == 200
     assert response.json()["error"]["message"]

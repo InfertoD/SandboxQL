@@ -4,10 +4,10 @@ No database and no mocks here: `prepare()` is a pure function from SQL text to s
 """
 
 import pytest
-from app.validation import SqlRejected, Statement, prepare
 
 from app.config import Settings
 from app.models import SqlError
+from app.validation import SqlRejected, Statement, prepare
 
 
 def rejection(sql: str, settings: Settings) -> SqlError:
@@ -95,6 +95,8 @@ def test_ranges_after_cyrillic_and_emoji_match_the_editor(settings: Settings) ->
         ("ALTER INDEX i RENAME TO j", "ALTER INDEX"),
         ("CREATE UNIQUE INDEX i ON t (id) WHERE id > 0", "CREATE INDEX"),
         ("CREATE VIEW v AS SELECT 1 AS a", "CREATE VIEW"),
+        ("CREATE MATERIALIZED VIEW m AS SELECT 1 AS a", "CREATE MATERIALIZED VIEW"),
+        ("DROP MATERIALIZED VIEW m", "DROP MATERIALIZED VIEW"),
         ("CREATE SEQUENCE s", "CREATE SEQUENCE"),
         ("ALTER SEQUENCE s RESTART", "ALTER SEQUENCE"),
         ("CREATE TYPE mood AS ENUM ('ok')", "CREATE TYPE"),
@@ -279,7 +281,7 @@ def test_syntax_error_position_is_right_after_non_ascii_text(settings: Settings)
     error = rejection(sql, settings)
 
     # 😀 takes two UTF-16 units, so the editor offset is one more than Python's index.
-    assert error.position == sql.index("SELEC") + 1
+    assert error.position == sql.index("SELEC 1") + 1
 
 
 def test_unterminated_string_is_a_syntax_error(settings: Settings) -> None:
