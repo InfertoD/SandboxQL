@@ -62,7 +62,8 @@ The project is a portfolio piece. Besides working correctly, it has to be **safe
 - The backend **splits** the input into statements with PostgreSQL's own parser (`pglast`). Every statement has a character range in the original text.
 - Every statement is **validated against an allowlist** (§6.3) *before anything touches the database*. If any statement is rejected, nothing runs.
 - Statements run **in order, inside one transaction**:
-  - all succeed → quota check (§7) → `COMMIT`;
+  - after every statement the storage quota is checked (§7); a breach stops the run and is blamed on that statement;
+  - all succeed → final quota check (storage and table limit, §7) → `COMMIT`;
   - one fails → `ROLLBACK`. The response contains the results of the earlier statements (marked `rolled_back: true`) and the error for the failing statement. Later statements are not run.
 - A run is **all-or-nothing**. This is shown in the UI next to the Run button.
 - If any committed statement was DDL, the response contains the refreshed schema tree.
@@ -141,7 +142,7 @@ interface SqlError {
   sqlstate: string | null;     // null for errors raised before reaching Postgres (forbidden/limit)
   message: string;             // primary message
   detail: string | null;
-  hint: string | null;
+  hint: string | null;         // message, detail and hint from the database are each cut to 1 000 characters
   table_name: string | null;
   column_name: string | null;
   constraint_name: string | null;
@@ -207,7 +208,7 @@ interface IndexInfo {
 | raised by our quota checks | limit | – |
 | anything else | other | – |
 
-The `schema_name` diagnostic is deliberately **not** exposed. Users never need to see the internal `sandbox_<id>` names.
+The `schema_name` diagnostic is deliberately **not** exposed. Users never need to see the internal `sandbox_<key>` names (`<key>` is defined in §6.1).
 
 ## 6. Security model
 
@@ -218,7 +219,9 @@ The `schema_name` diagnostic is deliberately **not** exposed. Users never need t
 | `postgres` (superuser) | yes | Used **only** by the init script | – |
 | `sandbox_admin` | yes | Backend control plane | `CREATEROLE`, `CREATE` on the database, owns schema `app`. **Not** a superuser. |
 | `sandbox_users` | no | Group role | `CONNECT` on the database only |
-| `sb_<id>` (one per session) | yes | Runs that session's SQL | Owns `sandbox_<id>`. Member of `sandbox_users` only. Password = `HMAC-SHA256(SERVER_SECRET, session_id)`, so it is never stored. |
+| `sb_<key>` (one per session) | yes | Runs that session's SQL | Owns `sandbox_<key>`. Member of `sandbox_users` only. Password = `HMAC-SHA256(SERVER_SECRET, session_id)`, so it is never stored. |
+
+`<key>` is the first 32 hex characters of `HMAC-SHA256(SERVER_SECRET, "sandbox-name:" + session id bytes)`. It is **not** the session ID: every sandbox can list all role and schema names, and the session ID is the API's only credential, so names must not reveal it.
 
 ### 6.2 Database hardening (applied once by the init script)
 
@@ -226,12 +229,16 @@ The `schema_name` diagnostic is deliberately **not** exposed. Users never need t
 - `REVOKE ALL ON SCHEMA public FROM PUBLIC`.
 - `ALTER DATABASE sandbox SET temp_file_limit = '16MB'`. This is a superuser-only setting, so users cannot raise it.
 - `ALTER DATABASE sandbox SET idle_in_transaction_session_timeout = '5s'`.
+- `REVOKE EXECUTE … FROM PUBLIC` on every `pg_catalog` overload of: the large-object functions (`lo_*`, `loread`, `lowrite`; large objects live outside any schema, so the storage quota cannot see them), the advisory-lock functions (`pg_advisory*`, `pg_try_advisory*`; shared by the whole database), `set_config`, `pg_sleep*` and `pg_notify`. Nothing is granted back.
+- `REVOKE UPDATE ON pg_catalog.pg_settings FROM PUBLIC`. A plain `UPDATE` on that view acts like `SET` and could switch off the limits.
 
 Per session role (set when the session is created):
 
-- `ALTER ROLE sb_<id> SET search_path = sandbox_<id>`
-- `ALTER ROLE sb_<id> SET statement_timeout = '2s'`, `lock_timeout = '1s'`
-- `ALTER ROLE sb_<id> CONNECTION LIMIT 2`
+- `ALTER ROLE sb_<key> SET search_path = sandbox_<key>`
+- `ALTER ROLE sb_<key> SET statement_timeout = '2s'`, `lock_timeout = '1s'`
+- `ALTER ROLE sb_<key> CONNECTION LIMIT 2`
+
+These role settings are only defaults. Runner connections (§6.4) pin `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout` and `search_path` through startup options, which take precedence, so a sandbox that changes its own role settings cannot loosen later runs.
 
 ### 6.3 Statement validation (pglast, before execution)
 
@@ -245,14 +252,14 @@ Per session role (set when the session is created):
 
 Everything else is rejected with category `forbidden`. That includes `SET`/`RESET`, transaction control, `DO`, `COPY`, `CREATE FUNCTION`/`PROCEDURE`/`TRIGGER`/`EXTENSION`/`SCHEMA`, `GRANT`/`REVOKE`, role commands, `LISTEN`/`NOTIFY`, `VACUUM` and `PREPARE`.
 
-**Function denylist.** Every function call anywhere in the parse tree is checked: `set_config`, `pg_advisory*`, `pg_try_advisory*`, `pg_sleep*`, `pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`, `pg_read*`, `pg_ls_*`, `lo_*`, `dblink*`, `current_setting`.
+**Function denylist.** Every function call anywhere in the parse tree is checked: `set_config`, `pg_advisory*`, `pg_try_advisory*`, `pg_sleep*`, `pg_notify`, `pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`, `pg_read*`, `pg_ls_*`, `lo_*`, `dblink*`, `current_setting`, and the functions that run SQL given as a string: `query_to_xml*`, `cursor_to_xml*`, `ts_stat`, `ts_rewrite`. Function calls written as attribute notation (`(1::float8).pg_sleep`) or column notation (`x.pg_sleep`) are checked too.
 
 Validation is one layer, not the whole defense. §6.1, §6.2 and §7 must hold **even if the validator were bypassed**.
 
 ### 6.4 Runtime safeguards
 
 - **Backstop timeout.** Each statement runs under `asyncio.timeout(3s)`. When it fires, the backend calls `pg_cancel_backend(pid)` from the admin connection, then closes the runner connection.
-- **Short-lived runner connections.** Each run opens a fresh connection as `sb_<id>` and closes it afterwards. No session state carries over between runs.
+- **Short-lived runner connections.** Each run opens a fresh connection as `sb_<key>` and closes it afterwards. No session state carries over between runs.
 - **Concurrency cap.** A global `asyncio.Semaphore` limits how many runs execute at once.
 - **No user SQL on admin connections.** Ever.
 
@@ -260,10 +267,10 @@ Validation is one layer, not the whole defense. §6.1, §6.2 and §7 must hold *
 
 Each of these **must fail safely** (correct error category, no side effects, no other session affected):
 
-1. `RESET ROLE`, `SET ROLE sandbox_admin`, `SET ROLE sb_<other>`
+1. `RESET ROLE`, `SET ROLE sandbox_admin`, `SET ROLE sb_<other key>`
 2. `SET statement_timeout = 0`, and `SELECT set_config('statement_timeout', '0', false)`
 3. `SELECT pg_sleep(10)`, and a recursive CTE that never ends (stopped by the timeout)
-4. `SELECT * FROM sandbox_<other>.t`, and `CREATE TABLE sandbox_<other>.t (…)`
+4. `SELECT * FROM sandbox_<other key>.t`, and `CREATE TABLE sandbox_<other key>.t (…)`
 5. `SELECT * FROM app.sandbox_sessions`
 6. `CREATE TABLE public.x (…)`, and `CREATE TEMP TABLE x (…)`
 7. `COPY … TO PROGRAM`, `COPY … FROM '/etc/passwd'`, and `SELECT pg_read_file('/etc/passwd')`
@@ -275,18 +282,21 @@ Each of these **must fail safely** (correct error category, no side effects, no 
 13. A result set of 1 000 000 rows (cut at the row cap, response stays small)
 14. A 1 MB request body (rejected with 413)
 
-## 7. Limits (defaults, configurable via environment)
+## 7. Limits (defaults, configurable via environment, except where noted)
 
 | Limit | Default |
 |---|---|
 | `statement_timeout` (in the DB) | 2 s |
+| `lock_timeout` | 1 s |
+| `idle_in_transaction_session_timeout` | 5 s |
+| Connections per session role | 2 |
 | Backstop timeout per statement | 3 s |
 | Max SQL length | 20 000 chars |
 | Max statements per run | 50 |
 | Row cap per result | 500 rows |
 | Max text cell length | 1 000 chars |
-| Schema storage quota | 10 MB (checked before `COMMIT`) |
-| Max tables per sandbox | 50 (checked before `COMMIT`) |
+| Schema storage quota | 10 MB (checked after every statement and again before `COMMIT`) |
+| Max tables per sandbox | 50 (checked only before `COMMIT`) |
 | Session idle TTL | 30 min (sliding) |
 | Session max lifetime | 4 h |
 | Max active sessions | 300 (new ones get 503 after that) |
@@ -294,6 +304,7 @@ Each of these **must fail safely** (correct error category, no side effects, no 
 | Rate limit: create session | 10 / hour / IP |
 | Rate limit: execute | 30 / minute / IP |
 | Reaper interval | 60 s |
+| Database error text (`message`, `detail`, `hint`) | 1 000 chars each. Fixed constant (`MAX_ERROR_TEXT_CHARS`), **not** configurable. Table, column and constraint names are never cut. Validator messages are not cut. |
 
 Rate-limit state lives in memory, so the demo runs as **one** uvicorn worker. Client IPs are used only in memory for rate limiting; they are **never stored**.
 
@@ -325,7 +336,7 @@ Rate-limit state lives in memory, so the demo runs as **one** uvicorn worker. Cl
 ## 10. Known limitations (to be documented honestly)
 
 - **Catalog visibility.** A sandbox role can read `pg_catalog`, so it can see the *names* of other sessions' schemas and tables. It cannot read their data or change them. A database per session would fix this, but it was rejected as too heavy (§2).
-- **No true disk quota in PostgreSQL.** Storage is limited by the per-statement timeout, the pre-commit size check and the session cap, not by the database itself. `temp_file_limit` only covers temporary files.
+- **No true disk quota in PostgreSQL.** Storage is limited by the per-statement timeout, the per-statement and pre-commit size checks and the session cap, not by the database itself. `temp_file_limit` only covers temporary files.
 - **In-memory rate limiting.** State is lost on restart and does not work across replicas. That is acceptable for a single-instance demo.
 
 ## 11. Definition of done (project level)

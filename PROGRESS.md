@@ -87,10 +87,10 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 
 ## 3. Current Development Status
 
-- **State:** stable. Phases 0-3 and the Phase 2 and 3 review fixes are complete and merged into local `main`.
-- **Branch:** `main` (Phase 3 merged with `--no-ff` as `4f875ab`; the Phase 3 review fixes merged with `--no-ff` from `fix/phase-3-review`). `origin/main` is at `da8e498` (the Phase 2 review-fixes merge), so Phases 0-2 are pushed; Phase 3 and its review fixes are **not pushed**.
-- **Last completed task:** Phase 3 review fixes (error text limit, shared types, stronger tests).
-- **Stability:** 390 tests passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
+- **State:** stable. Phases 0-3, the Phase 2 and 3 review fixes, and the SPEC sync are complete, merged into `main` and pushed to `origin/main`.
+- **Branch:** `main` (`docs/spec-update-and-agents` merged with `--no-ff`). `origin/main` is up to date.
+- **Last completed task:** `SPEC.md` synced with the code (user-approved edit): sandbox naming `sb_<key>`/`sandbox_<key>`, extra revokes and runner startup options (§6.2), denylist (§6.3), per-statement storage check (§4, §7, §10), error text limit (§5.2, §7), more limits in §7 (`lock_timeout`, idle-in-transaction timeout, role connection limit). The agent definitions in `.claude/agents` (`researcher`, `documenter`) are now tracked in Git.
+- **Stability:** 390 tests passed at the last code change (docs-only branch since); `ruff check`, `ruff format --check` and `mypy --strict` clean.
 
 ## 4. Current Task
 
@@ -106,7 +106,7 @@ No active task: waiting for the next task, **Phase 4: schema introspection** (`P
 - **Starlette deprecation warning.** Starlette warns that `httpx` with `TestClient` is deprecated in favour of `httpx2`. That package is not approved (`SPEC.md` §9), so we keep `httpx`. Ask the user before switching.
 - **`db-test` keeps running after `docker compose run`.** Stop it with `make test-down` or `docker compose --profile test down`. Its data is in tmpfs, so a restart gives a fresh database.
 - **Init script runs only on an empty data directory.** If `db/init/01-init.sh` changes, reset the dev database with `docker compose down -v`, which deletes the dev data.
-- **AWAITING THE USER'S DECISION: docs out of date.** SPEC §6.1/§6.2 and PLAN P1 still say the names contain the session ID. SPEC §6.2/§6.3 do not mention the new revokes (`pg_settings`, `set_config`, `pg_sleep*`, `pg_notify`) or `pg_notify` in the denylist. SPEC §7 says storage is checked only before COMMIT. They were not edited because changes to them need approval.
+- **`PLAN.md` is still out of date and needs the user's approval to edit.** P1 and the diagrams (lines 25, 29, 117-119) still say sandbox names are `sb_<id>`/`sb_<hex>` (they use `db.sandbox_key()`); other stale parts: P2 (line 146) says offsets are bytes (they are code points) and uses `fetchmany` (results are streamed), P3 step 3 puts `forbidden`/`limit` error building in `diagnostics.py` (it stays in `validation.py`/`executor.py`). `SPEC.md` was synced with the code (see §3).
 - **The dev database lacks ALL init changes since 2026-12-14**, including the large-object and advisory-lock revokes and the new revokes. Until the user runs `docker compose down -v` (deletes dev data), a sandbox there can still loosen its limits with `UPDATE pg_settings`. `db-test` is on tmpfs, so `docker compose --profile test down` is enough there.
 - **Sessions created in a dev database under the old naming** (`hex` names): the first reaper tick after the backend starts treats their role and schema as orphans and drops them, so their data is lost. Their rows remain until they expire (at most 4 h after creation); until then `execute` and `reset` return 500 for them, while `DELETE` works. `down -v` avoids this. Changing `SERVER_SECRET` has the same effect on all sessions.
 - **uvicorn's access log still prints request paths**, which contain session IDs. Decide in Phase 9 (e.g. `--no-access-log`). Nothing in a sandbox can read it.
