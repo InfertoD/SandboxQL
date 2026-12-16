@@ -39,6 +39,15 @@ def open_connections(admin_conn: psycopg.Connection, sandbox: Sandbox) -> int:
     return int(row[0])
 
 
+def query_is_running(admin_conn: psycopg.Connection, sandbox: Sandbox) -> bool:
+    cur = admin_conn.execute(
+        "SELECT 1 FROM pg_stat_activity"
+        " WHERE usename = %s AND state = 'active' AND query ~ 'generate_series'",
+        (role_name(sandbox.settings, sandbox.id),),
+    )
+    return cur.fetchone() is not None
+
+
 # ---------------------------------------------------------------- results
 
 
@@ -579,12 +588,14 @@ async def test_dropping_the_session_during_a_run_is_reported_not_raised(
     run = asyncio.create_task(
         sandbox.run(SLOW_QUERY, statement_timeout_ms=10_000, backstop_timeout_ms=10_000)
     )
-    await wait_until(lambda: open_connections(admin_conn, sandbox) == 1, "run did not start")
+    await wait_until(lambda: query_is_running(admin_conn, sandbox), "run did not start")
 
     await sessions.drop_session(pool, sandbox.id, sandbox.settings)
 
     response = await run
     assert response.error is not None
+    # Class 57 also holds the timeout code, but this user's query was not too slow.
+    assert (response.error.category, response.error.sqlstate) == ("other", "57P01")
     assert not response.committed
 
 
@@ -600,8 +611,8 @@ async def test_dropping_the_session_while_its_run_is_queued_is_session_not_found
         await queued
 
 
-async def test_reset_at_any_moment_of_a_run_never_crashes_either(
-    sandbox: Sandbox, admin_conn: psycopg.Connection
+async def test_reset_at_any_moment_of_a_run_stops_it_and_empties_the_sandbox(
+    sandbox: Sandbox,
 ) -> None:
     """The short delays hit a run that is still connecting. If the reset missed it, the run would
     go on for several seconds and the reset would wait for all of it."""
@@ -618,7 +629,8 @@ async def test_reset_at_any_moment_of_a_run_never_crashes_either(
             )
             response = await run
 
-        assert response.committed == (response.error is None)
+        assert response.error is not None, f"no error for a reset after {delay} s"
+        assert await sandbox.scalar("SELECT to_regclass('t')") is None
 
 
 async def test_run_whose_login_is_cut_off_by_a_reset_is_reported_not_raised(

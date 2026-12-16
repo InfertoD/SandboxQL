@@ -6,8 +6,11 @@ is reached (`forbidden`, parser errors, statement limit) in test_validation.py; 
 storage and table quotas in test_executor.py.
 """
 
+import psycopg
 import pytest
 
+from app import diagnostics
+from app.db import connect_runner
 from app.models import SqlError, TextRange
 from tests.conftest import Sandbox
 
@@ -298,6 +301,14 @@ async def test_constraint_name_equals_the_name_in_the_catalog(sandbox: Sandbox, 
             *("data", "22001", None),
             id="text-too-long",
         ),
+        # These two codes are not listed one by one in SPEC §5.3; only their class is.
+        pytest.param("SELECT 'a' ~ '('", "data", "2201B", None, id="bad-regex-by-class"),
+        pytest.param(
+            "CREATE TABLE t (a text); CREATE INDEX ON t (a);"
+            "INSERT INTO t SELECT string_agg(md5(i::text), '') FROM generate_series(1, 500) i",
+            *("limit", "54000", None),
+            id="oversized-index-row-by-class",
+        ),
         pytest.param(
             "SELECT * FROM app.sandbox_sessions",
             *("permission", "42501", "app.sandbox_sessions"),
@@ -346,6 +357,76 @@ async def test_postgres_hint_is_passed_on(sandbox: Sandbox) -> None:
 
     assert error.category == "undefined_object"
     assert error.hint == 'Perhaps you meant to reference the column "users.name".'
+
+
+# ---------------------------------------------------------------- size of the error text
+
+
+async def test_huge_message_is_cut_and_the_rest_of_the_error_is_kept(sandbox: Sandbox) -> None:
+    """PostgreSQL quotes the bad value in full, so a short query could return megabytes."""
+    error = await failure(sandbox, "SELECT repeat('x', 5000000)::int")
+
+    start = 'invalid input syntax for type integer: "'
+    assert error.message == start + "x" * (1000 - len(start))
+    assert (error.category, error.sqlstate) == ("data", "22P02")
+
+
+async def test_cutting_the_message_does_not_move_the_position(sandbox: Sandbox) -> None:
+    sql = f"SELECT '😀', '{'x' * 5000}'::int"
+
+    error = await failure(sandbox, sql)
+
+    assert len(error.message) == 1000
+    assert (error.category, error.sqlstate) == ("data", "22P02")
+    assert error.position is not None
+    assert in_editor(sql, error.position).startswith("'xxx")
+
+
+async def test_huge_detail_is_cut(sandbox: Sandbox) -> None:
+    """The repeated text compresses well enough to fit into the unique index."""
+    await sandbox.ok("CREATE TABLE t (a text UNIQUE); INSERT INTO t SELECT repeat('x', 50000)")
+
+    error = await failure(sandbox, "INSERT INTO t SELECT repeat('x', 50000)")
+
+    start = "Key (a)=("
+    assert error.detail == start + "x" * (1000 - len(start))
+    assert error.constraint_name == "t_a_key"
+
+
+@pytest.mark.parametrize(("length", "kept"), [(999, 999), (1000, 1000), (1001, 1000)])
+async def test_text_limit_is_inclusive_and_never_applies_to_names(
+    sandbox: Sandbox, length: int, kept: int
+) -> None:
+    """No statement a sandbox may run gives a long hint, so RAISE produces one, directly on the
+    runner connection because the validator refuses DO. Names must stay whole: the UI compares
+    them with the catalog."""
+    raise_error = f"""
+        DO $$ BEGIN RAISE EXCEPTION USING
+            MESSAGE = repeat('м', {length}), DETAIL = repeat('d', {length}),
+            HINT = repeat('h', {length}), TABLE = repeat('t', {length}),
+            COLUMN = repeat('c', {length}), CONSTRAINT = repeat('n', {length});
+        END $$"""
+    async with await connect_runner(sandbox.settings, sandbox.id) as conn:
+        with pytest.raises(psycopg.Error) as raised:
+            await conn.execute(raise_error.encode())
+
+    error = diagnostics.from_psycopg(raised.value, None)
+
+    assert (error.message, error.detail, error.hint) == ("м" * kept, "d" * kept, "h" * kept)
+    assert (error.table_name, error.column_name, error.constraint_name) == (
+        "t" * length,
+        "c" * length,
+        "n" * length,
+    )
+
+
+def test_message_of_an_error_not_sent_by_the_server_is_cut_too() -> None:
+    """Such an error, e.g. a lost connection, has no diagnostic fields, only its own text."""
+    error = diagnostics.from_psycopg(psycopg.OperationalError("x" * 5000), None)
+
+    assert error.message == "x" * 1000
+    assert (error.category, error.sqlstate) == ("other", None)
+    assert (error.detail, error.hint) == (None, None)
 
 
 # ---------------------------------------------------------------- exact position

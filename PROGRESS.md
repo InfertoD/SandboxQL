@@ -79,13 +79,18 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
   - Replaced `_database_error` in `executor.py`; `executor._run` still attaches `statement_index`/range for every kind of error.
   - `forbidden` and `limit` errors raised by our own code stay in `validation.py`/`executor.py` (see §7).
   - Tests: 381 in total, all passing (`tests/test_diagnostics.py`: 45 cases, plus 1 in `test_api_execute.py`). `ruff check`, `ruff format --check` and `mypy --strict` clean.
+- **Phase 3 review fixes** (branch `fix/phase-3-review`, merged into `main`; commits `993b9a4`, `a77a564`, `1e5af4b`, `3ac2b6f` tests, `b3b2ff8` fix, `9eb1bc0` refactor)
+  - **Response size limit:** in `diagnostics.py`, `message` (including the `str(exc)` fallback), `detail` and `hint` are each cut to `MAX_ERROR_TEXT_CHARS = 1000` characters. `table_name`, `column_name` and `constraint_name` are never cut, since the UI matches them with the catalog. Before: `SELECT repeat('x', 5000000)::int` returned a 5 MB response (measured).
+  - **Shared types:** `Category` and `ConstraintType` are defined once in `models.py`, used by `SqlError` and imported by `diagnostics.py`. The OpenAPI schema is unchanged.
+  - **New tests:** class fallback cases (`2201B`, `54000`); a session dropped mid-run is `other`/`57P01`, never a timeout; a reset during a run always gives an error and leaves no table (the old assertion could never fail). These checks were proven by temporarily breaking a copy of the code. Both timing-dependent tests passed 30 of 30 runs.
+  - Tests: 390 in total, all passing; `ruff check`, `ruff format --check` and `mypy --strict` clean.
 
 ## 3. Current Development Status
 
-- **State:** stable. Phases 0-3 and the Phase 2 review fixes are complete and merged into local `main`.
-- **Branch:** `main` (Phase 3 merged with `--no-ff`; the feature branch commits are `a1674ee`, `d28e8a0`, `2875485`, `511e9b4`). `origin/main` is at `da8e498` (the Phase 2 review-fixes merge), so Phases 0-2 are pushed; Phase 3 is **not pushed**.
-- **Last completed task:** Phase 3, constraint diagnostics.
-- **Stability:** 381 tests passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
+- **State:** stable. Phases 0-3 and the Phase 2 and 3 review fixes are complete and merged into local `main`.
+- **Branch:** `main` (Phase 3 merged with `--no-ff` as `4f875ab`; the Phase 3 review fixes merged with `--no-ff` from `fix/phase-3-review`). `origin/main` is at `da8e498` (the Phase 2 review-fixes merge), so Phases 0-2 are pushed; Phase 3 and its review fixes are **not pushed**.
+- **Last completed task:** Phase 3 review fixes (error text limit, shared types, stronger tests).
+- **Stability:** 390 tests passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
 
 ## 4. Current Task
 
@@ -109,7 +114,8 @@ No active task: waiting for the next task, **Phase 4: schema introspection** (`P
 - **A session role can still change its own password** (`ALTER ROLE CURRENT_USER PASSWORD 'x'`), which would lock that session out of its own role. PostgreSQL gives a non-superuser setup no way to forbid it. The Phase 2 validator covers it: `AlterRoleStmt` is not on the allowlist. Other self-set role settings (e.g. `work_mem`) also persist until the next reset; runner startup options pin only the four limits.
 - **Concurrent drops of the same sandbox can race.** This happens if the reaper and `DELETE /api/sessions/{id}` hit the same sandbox at the same moment. The loser can fail on `DROP OWNED BY` for a role that no longer exists: the reaper logs it, while the API would return a 500. It's rare and nothing leaks, since the next reaper tick cleans up. Fix it in Phase 5 hardening, for example by locking the session row (`SELECT … FOR UPDATE`) in `_drop_sandbox`. Not with an advisory lock: the advisory lock functions are revoked from `PUBLIC`, including `sandbox_admin`.
 - **`ExecuteResponse.schema` is always null** until Phase 4.
-- **Memory and response size.** A single huge cell (e.g. `repeat('x', 500000000)`) is loaded into backend memory before being cut to 1000 characters, and there is no cap on total response size (wide rows x 500 rows x 50 statements). Database error messages have no length cap either: an error can quote a huge value (e.g. `repeat('x', 1000000)::int`). That last point is reasoned, not measured. Phase 5.
+- **Memory and response size.** A single huge cell (e.g. `repeat('x', 500000000)`) is loaded into backend memory before being cut to 1000 characters, and there is no cap on total response size (wide rows x 500 rows x 50 statements). Database error text is now cut in the response (1000 characters per field, measured and fixed), but the full text is still received into backend memory before the cut. Validator messages (`validation.py`: pglast syntax errors, and the `forbidden` message, which quotes words or a function name) are not cut to 1000; they are bounded only by the 20,000-character SQL limit. Phase 5.
+- **PostgreSQL log growth (MUST be solved before the public demo).** PostgreSQL writes full error messages to its own log (about 6 MB of log for 6 MB of error text, measured in the review), so repeated requests can fill the disk. Phase 5.
 - **No whole-run time limit**, only per statement: 50 statements can hold one of the 8 run slots for about 100 s. Phase 5.
 - **Refused types:** `ALTER TYPE ... ADD VALUE` (`AlterEnumStmt`) and composite types (`CompositeTypeStmt`) are rejected because SPEC §6.3 does not list them.
 - `GET /api/sessions/{id}` deliberately does not extend the TTL; only `/execute` does.
@@ -119,7 +125,7 @@ No active task: waiting for the next task, **Phase 4: schema introspection** (`P
 ## 6. Next Steps
 
 1. **Phase 4: schema introspection** (`PLAN.md` P4), on a new branch `feature/schema-introspection` from `main`. Tests first (real PostgreSQL), run the `researcher`, then implement; fills `ExecuteResponse.schema` and the `SchemaTree` models. Then run the `documenter` and merge `--no-ff`.
-2. Phase 5 (hardening), then 6 -> 9 (frontend, CI, deployment).
+2. Phase 5 (hardening), then 6 -> 9 (frontend, CI, deployment). Phase 5 must include limiting PostgreSQL log growth from large error messages (see §5); this blocks the public demo.
 
 ## 7. Important Technical Decisions
 
@@ -148,6 +154,8 @@ No active task: waiting for the next task, **Phase 4: schema introspection** (`P
 - **Runs in one sandbox are serialized** (role connection limit is 2). A queued run holds no global `RunLimiter` slot.
 - **Quota recovery:** after a failed run over the quota, `VACUUM (FULL)` runs on the runner connection, because ROLLBACK does not shrink files and the sandbox would stay over quota. Plain `VACUUM` does not shrink indexes.
 - **Diagnostics (`diagnostics.py`):** `forbidden` and `limit` errors raised by our own code are still built in `validation.py` and `executor.py`, not in `diagnostics.py` as `PLAN.md` P3 step 3 suggests: they already worked, and `validation.py` importing `diagnostics.py` would be an import cycle (user approved). A storage-check failure right after a statement is blamed on that statement, since `current` is still set.
+- **Error text limit:** `message`, `detail` and `hint` in a `SqlError` are each cut to `MAX_ERROR_TEXT_CHARS = 1000` (a constant, not an environment variable). Identifier fields (`table_name`, `column_name`, `constraint_name`) are never cut.
+- **Type aliases in `models.py`** (`Category`, `ConstraintType`) are plain assignments, not `type` statements: Pydantic turns a `type` alias into its own OpenAPI component and would change the schema.
 - **PostgreSQL 16 error facts** (the tests rely on them):
   - NOT NULL violations have no constraint name, only the column.
   - Deleting a referenced parent row reports the CHILD table (the FK owner).

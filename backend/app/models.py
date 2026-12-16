@@ -106,23 +106,26 @@ class StatementResult(BaseModel):
     duration_ms: float
 
 
+# Plain assignments: a `type` alias would become a schema of its own in OpenAPI.
+Category = Literal[
+    "constraint",
+    "syntax",
+    "undefined_object",
+    "data",
+    "permission",
+    "forbidden",
+    "timeout",
+    "limit",
+    "other",
+]
+ConstraintType = Literal["not_null", "foreign_key", "unique", "check", "exclusion"]
+
+
 class SqlError(BaseModel):
     """Why a run failed. Part of a 200 response: SQL errors are not HTTP errors."""
 
-    category: Literal[
-        "constraint",
-        "syntax",
-        "undefined_object",
-        "data",
-        "permission",
-        "forbidden",
-        "timeout",
-        "limit",
-        "other",
-    ]
-    constraint_type: Literal["not_null", "foreign_key", "unique", "check", "exclusion"] | None = (
-        None
-    )
+    category: Category
+    constraint_type: ConstraintType | None = None
     sqlstate: str | None = None
     message: str
     detail: str | None = None
