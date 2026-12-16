@@ -94,3 +94,22 @@ def test_idle_ttl_cannot_exceed_max_lifetime() -> None:
 
     with pytest.raises(ValueError):
         Settings.from_env(env)
+
+
+def test_execution_limit_defaults_match_the_spec() -> None:
+    settings = Settings.from_env(VALID_ENV)
+
+    assert settings.backstop_timeout_ms == 3000
+    assert settings.max_sql_chars == 20_000
+    assert settings.max_statements_per_run == 50
+    assert settings.max_result_rows == 500
+    assert settings.max_cell_chars == 1000
+    assert settings.schema_quota_bytes == 10 * 1024 * 1024
+    assert settings.max_tables == 50
+    assert settings.max_concurrent_runs == 8
+
+
+@pytest.mark.parametrize("name", ["MAX_CONCURRENT_RUNS", "MAX_RESULT_ROWS", "BACKSTOP_TIMEOUT_MS"])
+def test_execution_limits_must_be_positive(name: str) -> None:
+    with pytest.raises(ValueError):
+        Settings.from_env({**VALID_ENV, name: "0"})
