@@ -1,17 +1,10 @@
 """Turn a PostgreSQL error into the SqlError shown to the user (SPEC.md §5.2, §5.3)."""
 
-from typing import Literal
-
 import psycopg
 
-from app.models import SqlError
+from app.models import Category, ConstraintType, SqlError
 from app.offsets import utf16_offset
 from app.validation import Statement
-
-type Category = Literal[
-    "constraint", "syntax", "undefined_object", "data", "permission", "timeout", "limit", "other"
-]
-type ConstraintType = Literal["not_null", "foreign_key", "unique", "check", "exclusion"]
 
 CONSTRAINT_TYPES: dict[str, ConstraintType] = {
     "23502": "not_null",
