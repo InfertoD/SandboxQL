@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ApiError(BaseModel):
@@ -68,3 +68,77 @@ class TableInfo(BaseModel):
 
 class SchemaTree(BaseModel):
     tables: list[TableInfo]
+
+
+# ---------------------------------------------------------------- execution
+
+
+class ExecuteRequest(BaseModel):
+    sql: str
+
+
+class TextRange(BaseModel):
+    """Half-open range in UTF-16 code units, the unit CodeMirror uses."""
+
+    start: int
+    end: int
+
+
+class ResultColumn(BaseModel):
+    name: str
+    type_name: str
+
+
+# bool comes first so that `true` is never read as the integer 1.
+type CellValue = bool | int | float | str | None
+
+
+class StatementResult(BaseModel):
+    index: int
+    range: TextRange
+    statement_type: str
+    status: Literal["ok", "error", "rolled_back"]
+    command_tag: str | None = None
+    columns: list[ResultColumn] = []
+    rows: list[list[CellValue]] = []
+    row_count: int | None = None
+    truncated: bool = False
+    duration_ms: float
+
+
+class SqlError(BaseModel):
+    """Why a run failed. Part of a 200 response: SQL errors are not HTTP errors."""
+
+    category: Literal[
+        "constraint",
+        "syntax",
+        "undefined_object",
+        "data",
+        "permission",
+        "forbidden",
+        "timeout",
+        "limit",
+        "other",
+    ]
+    constraint_type: Literal["not_null", "foreign_key", "unique", "check", "exclusion"] | None = (
+        None
+    )
+    sqlstate: str | None = None
+    message: str
+    detail: str | None = None
+    hint: str | None = None
+    table_name: str | None = None
+    column_name: str | None = None
+    constraint_name: str | None = None
+    statement_index: int | None = None
+    statement_range: TextRange | None = None
+    position: int | None = None
+
+
+class ExecuteResponse(BaseModel):
+    results: list[StatementResult]
+    error: SqlError | None
+    committed: bool
+    # Named `schema` in JSON; that name is taken by a BaseModel method in Python.
+    schema_tree: SchemaTree | None = Field(default=None, alias="schema")
+    duration_ms: float

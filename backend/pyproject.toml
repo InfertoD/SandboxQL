@@ -36,3 +36,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "ASYNC", "RUF"]
 [tool.mypy]
 strict = true
 files = ["app", "tests"]
+
+[[tool.mypy.overrides]]
+module = "pglast.*" # ships no type information
+ignore_missing_imports = true

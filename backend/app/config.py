@@ -40,6 +40,16 @@ class Settings(BaseModel):
     role_connection_limit: int = Field(default=2, gt=0)
     idle_in_transaction_timeout_ms: int = Field(default=5000, gt=0)
 
+    # Execution limits (SPEC.md §7)
+    backstop_timeout_ms: int = Field(default=3000, gt=0)
+    max_sql_chars: int = Field(default=20_000, gt=0)
+    max_statements_per_run: int = Field(default=50, gt=0)
+    max_result_rows: int = Field(default=500, gt=0)
+    max_cell_chars: int = Field(default=1000, gt=0)
+    schema_quota_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
+    max_tables: int = Field(default=50, gt=0)
+    max_concurrent_runs: int = Field(default=8, gt=0)
+
     @model_validator(mode="after")
     def _idle_ttl_within_lifetime(self) -> Self:
         if self.session_idle_ttl_seconds > self.session_max_lifetime_seconds:
