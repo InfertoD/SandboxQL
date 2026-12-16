@@ -57,7 +57,7 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
   - `reset_session` also runs `ALTER ROLE … RESET ALL` and `ALTER ROLE … IN DATABASE … RESET ALL`, then re-applies the role defaults (`_apply_role_settings`, shared with `create_session`).
   - Session creation is serialized with `LOCK TABLE app.sandbox_sessions IN SHARE ROW EXCLUSIVE MODE` instead of an advisory lock. Admin pool connections get `lock_timeout=5000` and `statement_timeout=30000`.
   - The init script revokes `EXECUTE` from `PUBLIC` on every overload of `lo_*`, `loread`, `lowrite`, `pg_advisory*` and `pg_try_advisory*`.
-- **Phase 2: validation and execution engine** (`PLAN.md` P2, branch `feature/execution-engine`)
+- **Phase 2: validation and execution engine** (`PLAN.md` P2)
   - `offsets.py`: `utf16_offset(text, index)`, converts a code-point index to a UTF-16 offset for the frontend.
   - `validation.py`: `prepare(sql, settings)` splits with `pglast`, applies the statement allowlist and function denylist, and enforces the statement cap. It returns `Statement`s or raises `SqlRejected` carrying a `SqlError` (`syntax`, `limit` or `forbidden`).
   - `executor.py`: `run_sql` opens the runner via `db.connect_runner` and runs everything in one transaction. It applies the row cap and cell truncation, runs a backstop timeout with `pg_cancel_backend`, and checks the storage/table quota before `COMMIT`. `RunLimiter` caps concurrent runs globally and runs each sandbox's submissions one at a time.
@@ -70,7 +70,7 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 ## 3. Current Development Status
 
 - **State:** under development. Phases 0-2 are complete and verified; Phase 3 is next.
-- **Branch:** `feature/execution-engine`, to be merged into `main` with `--no-ff`. Local `main` equals `origin/main` (`git rev-list --count origin/main..main` is 0); the Phase 2 commits are local only and unpushed.
+- **Branch:** `main`. `feature/execution-engine` was merged with `--no-ff` and re-verified on `main`. Phase 2 is not pushed to `origin` yet.
 - **Last completed task:** Phase 2, the validation and execution engine.
 - **Stability:** stable. Verified: `pytest` 302 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean; a manual `curl` run against the dev stack behaves as specified.
 
