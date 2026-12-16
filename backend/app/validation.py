@@ -45,6 +45,7 @@ DENIED_FUNCTION = re.compile(
     r"""
     set_config | current_setting          # would loosen or reveal limits
     | pg_sleep.* | pg_(try_)?advisory.*   # hold resources shared by all sandboxes
+    | pg_notify                           # NOTIFY is forbidden too
     | pg_terminate_backend | pg_cancel_backend | pg_reload_conf
     | pg_read.* | pg_ls_.* | lo_.* | dblink.*
     | query_to_xml.* | cursor_to_xml.* | ts_stat | ts_rewrite   # run SQL passed as a string
@@ -184,6 +185,11 @@ class _FunctionFinder(Visitor):  # type: ignore[misc]
     def visit_A_Indirection(self, _: Ancestor, node: ast.A_Indirection) -> None:
         # Attribute notation is a function call too: (1::float8).pg_sleep
         self.names.extend(i.sval for i in node.indirection if isinstance(i, ast.String))
+
+    def visit_ColumnRef(self, _: Ancestor, node: ast.ColumnRef) -> None:
+        # So is column notation: `x.pg_sleep` means pg_sleep(x) if x has no such column. A lone
+        # name is never a call, so the first field is skipped. The last may be `*` (A_Star).
+        self.names.extend(f.sval for f in node.fields[1:] if isinstance(f, ast.String))
 
 
 def _denied_function(node: ast.Node) -> str | None:

@@ -31,8 +31,9 @@ ALTER DATABASE :"db" SET idle_in_transaction_session_timeout = '5s';
 
 -- Large objects live outside any schema, so the per-sandbox storage quota cannot see them;
 -- advisory locks are shared by the whole database, so one sandbox could block another or
--- the control plane. Nobody needs them: revoke every overload from PUBLIC (the app uses
--- none of them either, so nothing is granted back).
+-- the control plane. pg_sleep holds a run slot, and pg_notify reaches every database session.
+-- Nobody needs them: revoke every overload from PUBLIC (the app uses none of them either, so
+-- nothing is granted back).
 DO $$
 DECLARE
     fn regprocedure;
@@ -40,7 +41,7 @@ BEGIN
     FOR fn IN
         SELECT p.oid::regprocedure FROM pg_proc p
         WHERE p.pronamespace = 'pg_catalog'::regnamespace
-          AND p.proname ~ '^(lo_|lo(read|write)$|pg_advisory|pg_try_advisory)'
+          AND p.proname ~ '^(lo_|lo(read|write)$|pg_advisory|pg_try_advisory|pg_sleep|pg_notify$)'
     LOOP
         EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', fn);
     END LOOP;
