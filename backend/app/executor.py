@@ -196,7 +196,7 @@ async def _columns(conn: AsyncConnection[TupleRow], header: PGresult | None) -> 
         return []
     # format_type gives the names the schema tree uses, and knows the sandbox's own types.
     calls = sql.SQL(", ").join(
-        sql.SQL("format_type({}, {})").format(header.ftype(i), header.fmod(i))
+        sql.SQL("pg_catalog.format_type({}, {})").format(header.ftype(i), header.fmod(i))
         for i in range(header.nfields)
     )
     names = await (await conn.execute(sql.SQL("SELECT {}").format(calls))).fetchone()
@@ -223,15 +223,22 @@ def _cell(value: object, max_chars: int) -> CellValue:
 
 # ---------------------------------------------------------------- quota and rollback
 
+# These queries share a connection with user SQL, so every catalog name is qualified: a sandbox
+# may create its own `pg_class`, and it must never be read instead of the real one.
+
 
 async def _usage(conn: AsyncConnection[TupleRow], session_id: UUID) -> tuple[int, int]:
     """Bytes stored (with indexes and TOAST) and number of tables in the sandbox."""
     cur = await conn.execute(
         """
-        SELECT coalesce(sum(pg_total_relation_size(oid)) FILTER (WHERE relkind <> 'p'), 0)::int8,
-               count(*) FILTER (WHERE relkind <> 'S')
-        FROM pg_class
-        WHERE relnamespace = %s::regnamespace AND relkind IN ('r', 'p', 'm', 'S')
+        SELECT coalesce(
+                   pg_catalog.sum(pg_catalog.pg_total_relation_size(oid))
+                       FILTER (WHERE relkind <> 'p'),
+                   0
+               )::pg_catalog.int8,
+               pg_catalog.count(*) FILTER (WHERE relkind <> 'S')
+        FROM pg_catalog.pg_class
+        WHERE relnamespace = %s::pg_catalog.regnamespace AND relkind IN ('r', 'p', 'm', 'S')
         """,
         (schema_name(session_id),),
     )
@@ -265,8 +272,8 @@ async def _roll_back(conn: AsyncConnection[TupleRow], settings: Settings, sessio
             if size <= settings.schema_quota_bytes:
                 return
             cur = await conn.execute(
-                "SELECT relname FROM pg_class "
-                "WHERE relnamespace = %s::regnamespace AND relkind IN ('r', 'm')",
+                "SELECT relname FROM pg_catalog.pg_class "
+                "WHERE relnamespace = %s::pg_catalog.regnamespace AND relkind IN ('r', 'm')",
                 (schema_name(session_id),),
             )
             for (table,) in await cur.fetchall():

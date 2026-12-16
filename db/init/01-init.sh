@@ -41,12 +41,16 @@ BEGIN
     FOR fn IN
         SELECT p.oid::regprocedure FROM pg_proc p
         WHERE p.pronamespace = 'pg_catalog'::regnamespace
-          AND p.proname ~ '^(lo_|lo(read|write)$|pg_advisory|pg_try_advisory|pg_sleep|pg_notify$)'
+          AND p.proname ~ '^(lo_|lo(read|write)$|pg_advisory|pg_try_advisory|pg_sleep|pg_notify$|set_config$)'
     LOOP
         EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', fn);
     END LOOP;
 END
 $$;
+
+-- PostgreSQL lets PUBLIC update this view, which acts like SET: a plain UPDATE could switch off
+-- the limits. set_config (revoked above) does the same. Reading the view still works.
+REVOKE UPDATE ON pg_catalog.pg_settings FROM PUBLIC;
 
 -- Application metadata, owned by the control-plane role.
 CREATE SCHEMA app AUTHORIZATION sandbox_admin;
