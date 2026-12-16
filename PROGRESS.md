@@ -38,10 +38,10 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
   - Tests cover config, the DB hardening (against the real database) and the health/OpenAPI endpoints.
 - **Phase 1: session lifecycle** (`PLAN.md` P1)
   - `backend/app/sessions.py`:
-    - `create_session`, in one transaction: `LOCK TABLE` (see review fixes), the active-session cap check, `CREATE ROLE sb_<hex> LOGIN … CONNECTION LIMIT 2 IN ROLE sandbox_users`, `ALTER ROLE` settings (`search_path`, `statement_timeout`, `lock_timeout`), `CREATE SCHEMA … AUTHORIZATION` and the session row;
+    - `create_session`, in one transaction: `LOCK TABLE` (see review fixes), the active-session cap check, `CREATE ROLE sb_<key> LOGIN … CONNECTION LIMIT 2 IN ROLE sandbox_users`, `ALTER ROLE` settings (`search_path`, `statement_timeout`, `lock_timeout`), `CREATE SCHEMA … AUTHORIZATION` and the session row;
     - `get_session` (active only), `touch_session` (sliding TTL with `LEAST(now() + idle, created_at + max)`) and `reset_session` (drop and recreate the schema);
     - `drop_session`: `ALTER ROLE … NOLOGIN`, then `pg_terminate_backend(pid, 2000)`, then drop the schema, `DROP OWNED`, `DROP ROLE` and the row;
-    - `reap_once`: drops expired sessions plus orphans (a `sandbox_<hex>` schema or `sb_<hex>` role without a session row);
+    - `reap_once`: drops expired sessions plus orphans (a `sandbox_<key>` schema or `sb_<key>` role without a session row; `<key>` is `db.sandbox_key()`, see review fixes for Phase 2);
     - `run_reaper`: a background loop, started and cancelled in the lifespan.
   - `db.role_password()`: `HMAC-SHA256(SERVER_SECRET, session_id.bytes)`.
   - `config.py`: session and limit settings with the SPEC §7 defaults. Every field maps to its upper-cased environment variable.
@@ -53,26 +53,33 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
   - Tests cover provisioning, login with the derived password, **cross-session isolation** (no access to another schema, to `app`, or `CREATE` in `public`/`TEMP`), the cap, expiry and sliding TTL, reset, drop (killing live connections), the reaper and orphan sweep, and the HTTP contract.
 - **Review fixes for Phases 0–1** (branch `fix/review-findings`, merged into `main`)
   - All HTTP-layer errors use `ApiError {code, message}`: 422 `invalid_request` (raw input is not echoed), 404 `not_found`, 405 `method_not_allowed` (keeps the `Allow` header), any other `HTTPException` keeps its status, and unhandled exceptions return 500 `internal_error` (logged with `logger.exception`, no details leaked). OpenAPI documents 422 as `ApiError` on every route.
-  - `db.connect_runner(settings, session_id)`: the runner connection factory for Phase 2. It logs in as `sb_<hex>`, `autocommit=False`, with startup options `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout` (new setting `idle_in_transaction_timeout_ms`, env `IDLE_IN_TRANSACTION_TIMEOUT_MS`, default 5000) and `search_path`. `role_name`/`schema_name` now live in `db.py`.
+  - `db.connect_runner(settings, session_id)`: the runner connection factory for Phase 2. It logs in as `sb_<key>`, `autocommit=False`, with startup options `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout` (new setting `idle_in_transaction_timeout_ms`, env `IDLE_IN_TRANSACTION_TIMEOUT_MS`, default 5000) and `search_path`. `role_name`/`schema_name` now live in `db.py`.
   - `reset_session` also runs `ALTER ROLE … RESET ALL` and `ALTER ROLE … IN DATABASE … RESET ALL`, then re-applies the role defaults (`_apply_role_settings`, shared with `create_session`).
   - Session creation is serialized with `LOCK TABLE app.sandbox_sessions IN SHARE ROW EXCLUSIVE MODE` instead of an advisory lock. Admin pool connections get `lock_timeout=5000` and `statement_timeout=30000`.
-  - The init script revokes `EXECUTE` from `PUBLIC` on every overload of `lo_*`, `loread`, `lowrite`, `pg_advisory*` and `pg_try_advisory*`.
+  - The init script revokes `EXECUTE` from `PUBLIC` on every overload of `lo_*`, `loread`, `lowrite`, `pg_advisory*` and `pg_try_advisory*`. Later fixes added more revokes (see Phase 2 review fixes: `set_config`, `pg_sleep*`, `pg_notify`, `UPDATE` on `pg_settings`).
 - **Phase 2: validation and execution engine** (`PLAN.md` P2)
   - `offsets.py`: `utf16_offset(text, index)`, converts a code-point index to a UTF-16 offset for the frontend.
   - `validation.py`: `prepare(sql, settings)` splits with `pglast`, applies the statement allowlist and function denylist, and enforces the statement cap. It returns `Statement`s or raises `SqlRejected` carrying a `SqlError` (`syntax`, `limit` or `forbidden`).
-  - `executor.py`: `run_sql` opens the runner via `db.connect_runner` and runs everything in one transaction. It applies the row cap and cell truncation, runs a backstop timeout with `pg_cancel_backend`, and checks the storage/table quota before `COMMIT`. `RunLimiter` caps concurrent runs globally and runs each sandbox's submissions one at a time.
+  - `executor.py`: `run_sql` opens the runner via `db.connect_runner` and runs everything in one transaction. It applies the row cap and cell truncation, runs a backstop timeout with `pg_cancel_backend`, and checks the storage quota after every statement and the table limit before `COMMIT`. `RunLimiter` caps concurrent runs globally, runs each sandbox's submissions one at a time and lets resets go first (see §7).
   - `config.py` new settings (SPEC §7 defaults): `backstop_timeout_ms` 3000, `max_sql_chars` 20000, `max_statements_per_run` 50, `max_result_rows` 500, `max_cell_chars` 1000, `schema_quota_bytes` 10 MiB, `max_tables` 50, `max_concurrent_runs` 8.
   - `models.py`: `ExecuteRequest`, `ExecuteResponse`, `StatementResult`, `ResultColumn`, `TextRange`, `SqlError`.
   - `POST /api/sessions/{id}/execute`: 413 if SQL exceeds `max_sql_chars`, 404 for an unknown session, touches the session (sliding TTL). SQL errors return 200 with `error` set and `committed: false` (SPEC §5.1).
   - `db.py`: `RESULT_ADAPTERS`, used by the runner connection.
-  - Tests: 302 in total, all passing; run-to-run stable with no leftover roles, schemas or session rows.
+  - Tests: 302 in total as of this phase, all passing; run-to-run stable with no leftover roles, schemas or session rows.
+- **Phase 2 review fixes** (branch `fix/phase-2-review`, merged into `main`)
+  - **Session takeover:** role and schema names no longer contain the session ID. `db.sandbox_key()` is the first 32 hex chars of `HMAC-SHA256(SERVER_SECRET, b"sandbox-name:" + id bytes)`. `reap_once` reads sandbox names from the catalog first, then the session rows, and compares keys in Python. Unhandled-error logs and reaper logs no longer contain the ID.
+  - **Limits bypass:** the init script revokes `UPDATE` on `pg_settings` and `EXECUTE` on `set_config` from `PUBLIC`. `_usage`, `_columns` and the cleanup query qualify every catalog name with `pg_catalog.`.
+  - **Reset during a run:** `executor.reset_sandbox` stops the active run (`pg_terminate_backend`), waits for it, then resets. The interrupted run returns 200 with `error` and `committed: false`; queued runs wait and continue in the empty sandbox.
+  - **Storage quota** is checked after every statement (`_check_storage`); a breach stops the run and is blamed on that statement (`statement_index`). The table limit is still checked only at commit; the final check stays.
+  - **Denylist:** `ColumnRef` names after the first field are checked (`x.pg_sleep`), and `pg_notify` is denied. `pg_sleep*` and `pg_notify` are revoked from `PUBLIC`.
+  - Tests: 335 in total, all passing.
 
 ## 3. Current Development Status
 
-- **State:** under development. Phases 0-2 are complete and verified; Phase 3 is next.
-- **Branch:** `main`. `feature/execution-engine` was merged with `--no-ff` and re-verified on `main`. Phase 2 is not pushed to `origin` yet.
-- **Last completed task:** Phase 2, the validation and execution engine.
-- **Stability:** stable. Verified: `pytest` 302 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean; a manual `curl` run against the dev stack behaves as specified.
+- **State:** under development. Phases 0-2 and the Phase 2 review fixes are complete and verified; Phase 3 is next.
+- **Branch:** `main`. `fix/phase-2-review` was merged with `--no-ff`. Phase 2 and these fixes are not pushed to `origin`.
+- **Last completed task:** Phase 2 review fixes.
+- **Stability:** stable. Verified: `pytest` 335 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
 
 ## 4. Current Task
 
@@ -88,7 +95,11 @@ No active task. **Waiting for the next task:** Phase 3, constraint diagnostics (
 - **Starlette deprecation warning.** Starlette warns that `httpx` with `TestClient` is deprecated in favour of `httpx2`. That package is not approved (`SPEC.md` §9), so we keep `httpx`. Ask the user before switching.
 - **`db-test` keeps running after `docker compose run`.** Stop it with `make test-down` or `docker compose --profile test down`. Its data is in tmpfs, so a restart gives a fresh database.
 - **Init script runs only on an empty data directory.** If `db/init/01-init.sh` changes, reset the dev database with `docker compose down -v`, which deletes the dev data.
-- **The dev database still has the old init.** The 2026-12-14 init change (revoking the large-object and advisory-lock functions) has not been applied to the existing dev volume. The user needs to run `docker compose down -v` (deletes dev data) to pick it up. `db-test` is on tmpfs, so `docker compose --profile test down` is enough there.
+- **AWAITING THE USER'S DECISION: docs out of date.** SPEC §6.1/§6.2 and PLAN P1 still say the names contain the session ID. SPEC §6.2/§6.3 do not mention the new revokes (`pg_settings`, `set_config`, `pg_sleep*`, `pg_notify`) or `pg_notify` in the denylist. SPEC §7 says storage is checked only before COMMIT. They were not edited because changes to them need approval.
+- **The dev database lacks ALL init changes since 2026-12-14**, including the large-object and advisory-lock revokes and the new revokes. Until the user runs `docker compose down -v` (deletes dev data), a sandbox there can still loosen its limits with `UPDATE pg_settings`. `db-test` is on tmpfs, so `docker compose --profile test down` is enough there.
+- **Sessions created in a dev database under the old naming** (`hex` names): the first reaper tick after the backend starts treats their role and schema as orphans and drops them, so their data is lost. Their rows remain until they expire (at most 4 h after creation); until then `execute` and `reset` return 500 for them, while `DELETE` works. `down -v` avoids this. Changing `SERVER_SECRET` has the same effect on all sessions.
+- **uvicorn's access log still prints request paths**, which contain session IDs. Decide in Phase 9 (e.g. `--no-access-log`). Nothing in a sandbox can read it.
+- **Disk used by tables dropped within the same run is invisible to the quota until the run ends:** repeated CREATE/INSERT/DROP TABLE in one run can use more disk for a moment than the quota allows (measured: three 8 MB rounds took the database from 7 to 34 MB). A single statement can also write for up to its 2 s timeout. Phase 5.
 - **A session role can still change its own password** (`ALTER ROLE CURRENT_USER PASSWORD 'x'`), which would lock that session out of its own role. PostgreSQL gives a non-superuser setup no way to forbid it. The Phase 2 validator covers it: `AlterRoleStmt` is not on the allowlist. Other self-set role settings (e.g. `work_mem`) also persist until the next reset; runner startup options pin only the four limits.
 - **Concurrent drops of the same sandbox can race.** This happens if the reaper and `DELETE /api/sessions/{id}` hit the same sandbox at the same moment. The loser can fail on `DROP OWNED BY` for a role that no longer exists: the reaper logs it, while the API would return a 500. It's rare and nothing leaks, since the next reaper tick cleans up. Fix it in Phase 5 hardening, for example by locking the session row (`SELECT … FOR UPDATE`) in `_drop_sandbox`. Not with an advisory lock: the advisory lock functions are revoked from `PUBLIC`, including `sandbox_admin`.
 - **Basic error categories.** Only `timeout`, `limit`, `forbidden` and `syntax` are set. Every other database error is `other`, with sqlstate, message, detail and hint. Constraint fields and `position` for database errors come in Phase 3.
@@ -108,18 +119,22 @@ No active task. **Waiting for the next task:** Phase 3, constraint diagnostics (
 ## 7. Important Technical Decisions
 
 - **Session model:** each visitor gets a persistent sandbox with a sliding idle timeout (30 min) and a 4 h maximum lifetime. A "Reset sandbox" button empties it.
-- **Isolation:** one schema `sandbox_<hex>` plus one LOGIN role `sb_<hex>` per session, where `hex = uuid4().hex`. User SQL runs while logged in as that role, never through `SET ROLE`. The role password is `HMAC-SHA256(SERVER_SECRET, session_id)`, so it is never stored.
+- **Isolation:** one schema `sandbox_<key>` plus one LOGIN role `sb_<key>` per session, where `<key>` is `db.sandbox_key(settings, session_id)` (not the session ID). User SQL runs while logged in as that role, never through `SET ROLE`. The role password is `HMAC-SHA256(SERVER_SECRET, session_id)`, so it is never stored.
 - **Admin role:** `sandbox_admin` is not a superuser.
   - PG16 requires `createrole_self_grant = 'set, inherit'` so that it can run `CREATE SCHEMA … AUTHORIZATION sb_x`.
   - It holds `ADMIN` on `sandbox_users` so that it can add new roles to that group.
 - **Run semantics:** all statements in one run share one transaction, so a run is all-or-nothing. The SQL is split and validated with `pglast` (statement allowlist plus function denylist) before execution.
 - **Defense in depth:**
   - role-level `statement_timeout`, plus an `asyncio` backstop that calls `pg_cancel_backend`;
-  - a storage and table-count quota checked before `COMMIT`;
+  - a storage quota checked after every statement, and a table-count limit checked before `COMMIT`;
   - runner connections are short-lived and never pooled.
 - **HTTP errors:** every HTTP-layer error, including FastAPI validation errors, routing errors and unhandled exceptions, returns `ApiError {code, message}`; OpenAPI documents 422 as `ApiError`. SQL errors are not HTTP errors (SPEC §5.1).
 - **Runner connections pin their limits through startup options** (`db.connect_runner`). Startup options override `ALTER ROLE … SET` defaults, so a sandbox that changes its own role settings cannot loosen later runs. The role-level settings remain as defaults for direct logins, and reset restores them.
-- **Large objects and advisory locks are revoked from `PUBLIC`** in the init script (every `pg_catalog` overload, found through `pg_proc`). Large objects would bypass the schema storage quota, and advisory locks are shared across sandboxes. Nothing is granted back, since the app doesn't use them.
+- **Revoked from `PUBLIC`** in the init script (every `pg_catalog` overload, found through `pg_proc`): large-object functions (`lo_*`, `loread`, `lowrite`; they would bypass the storage quota), advisory locks (shared across sandboxes), `set_config`, `pg_sleep*` and `pg_notify`, plus `UPDATE` on `pg_settings`. Nothing is granted back, since the app doesn't use them.
+- **Names are public; the session ID is a secret credential.** Never put the ID in anything stored in PostgreSQL (names, settings) or in logs. Sandbox names derive from `db.sandbox_key()`.
+- **Qualify names with `pg_catalog.`** in anything the app runs on the runner connection, since the sandbox controls its own `search_path` and schema.
+- **Reaper order matters:** `reap_once` reads sandbox names from the catalog first, then the session rows. Reversed, a session created in between would look like an orphan.
+- **Reset/run coordination (`RunLimiter`, with one `SandboxRuns` per sandbox: `queue`, `in_use`, `resets`/`no_resets`):** a run takes `queue`, then a global slot, then `in_use`. A reset takes only `in_use`, so it never waits for a slot and holds no admin pool connection while waiting. `sessions.reset_session` alone does not stop runs; call `executor.reset_sandbox`.
 - **Offsets:** pglast AST and `scan` offsets are code points, not bytes as `PLAN.md` says. `ParseError` positions are wrong after non-ASCII text, so `_syntax_error` re-parses an ASCII copy.
 - **NUL** is rejected before parsing: the C parser stops at it and would leave the rest unchecked.
 - **Function denylist is stricter than SPEC §6.3:** it also refuses attribute notation such as `(1::float8).pg_sleep`, and functions that run SQL from a string (`query_to_xml*`, `cursor_to_xml*`, `ts_stat`, `ts_rewrite`).
@@ -134,7 +149,7 @@ No active task. **Waiting for the next task:** Phase 3, constraint diagnostics (
   - all identifiers are built with `psycopg.sql.Identifier`, and utility statements (`CREATE ROLE`, `ALTER ROLE`) take values through `sql.Literal`, since they can't use bind parameters;
   - creation is serialized with `LOCK TABLE app.sandbox_sessions IN SHARE ROW EXCLUSIVE MODE` so the cap can't be raced. Not an advisory lock: those are database-wide, so a sandbox could hold the key and stall creation; sandbox roles cannot lock the table;
   - admin pool connections run with `lock_timeout=5s` and `statement_timeout=30s` (startup options in `create_admin_pool`), so the control plane never waits forever;
-  - `_drop_sandbox` works on partial leftovers and checks the hex ID against `[0-9a-f]{32}`.
+  - `_drop_sandbox` works on partial leftovers and checks the sandbox key against `[0-9a-f]{32}`.
 - **Test fixtures** (`tests/conftest.py`):
   - `clean_sandboxes` drops every sandbox before and after each test, using its own SQL rather than app code;
   - `connect_as_session` logs in exactly as user SQL will;
