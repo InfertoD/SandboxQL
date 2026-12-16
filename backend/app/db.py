@@ -73,12 +73,23 @@ def role_password(settings: Settings, session_id: UUID) -> str:
     return hmac.new(key, session_id.bytes, hashlib.sha256).hexdigest()
 
 
-def role_name(session_id: UUID) -> str:
-    return f"sb_{session_id.hex}"
+def sandbox_key(settings: Settings, session_id: UUID) -> str:
+    """The part shared by a sandbox's role and schema name.
+
+    Every sandbox can list all roles and schemas, and the session ID is the API's only
+    credential, so names must not reveal it. The label keeps this value unrelated to
+    `role_password`, which uses the same secret.
+    """
+    key = settings.server_secret.get_secret_value().encode()
+    return hmac.new(key, b"sandbox-name:" + session_id.bytes, hashlib.sha256).hexdigest()[:32]
 
 
-def schema_name(session_id: UUID) -> str:
-    return f"sandbox_{session_id.hex}"
+def role_name(settings: Settings, session_id: UUID) -> str:
+    return f"sb_{sandbox_key(settings, session_id)}"
+
+
+def schema_name(settings: Settings, session_id: UUID) -> str:
+    return f"sandbox_{sandbox_key(settings, session_id)}"
 
 
 def runner_options(settings: Settings, session_id: UUID) -> str:
@@ -88,7 +99,7 @@ def runner_options(settings: Settings, session_id: UUID) -> str:
     changes its own role settings cannot loosen its limits for later runs. The value is built
     only from validated integers and a regex-checked schema name, so it needs no escaping.
     """
-    schema = schema_name(session_id)
+    schema = schema_name(settings, session_id)
     if not SCHEMA_NAME.fullmatch(schema):
         raise ValueError(f"invalid sandbox schema name: {schema!r}")
     timeouts = {
@@ -105,7 +116,7 @@ async def connect_runner(settings: Settings, session_id: UUID) -> AsyncConnectio
     """Open a short-lived connection that runs user SQL, logged in as the session's own role
     (never the admin role). Not in autocommit mode: one run is one transaction."""
     return await AsyncConnection.connect(
-        settings.conninfo(role_name(session_id), role_password(settings, session_id)),
+        settings.conninfo(role_name(settings, session_id), role_password(settings, session_id)),
         autocommit=False,
         options=runner_options(settings, session_id),
         context=RESULT_ADAPTERS,

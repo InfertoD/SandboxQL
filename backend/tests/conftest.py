@@ -77,7 +77,7 @@ def connect_as_session(settings: Settings) -> Iterator[Callable[[UUID], psycopg.
 
     def connect(session_id: UUID) -> psycopg.Connection:
         conn = psycopg.connect(
-            settings.conninfo(role_name(session_id), role_password(settings, session_id)),
+            settings.conninfo(role_name(settings, session_id), role_password(settings, session_id)),
             autocommit=True,
         )
         opened.append(conn)

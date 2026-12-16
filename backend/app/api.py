@@ -74,8 +74,8 @@ async def get_session(session_id: UUID, pool: Pool) -> SessionInfo:
 
 
 @router.delete("/sessions/{session_id}", status_code=204, responses=NOT_FOUND)
-async def delete_session(session_id: UUID, pool: Pool) -> None:
-    await sessions.drop_session(pool, session_id)
+async def delete_session(session_id: UUID, pool: Pool, settings: AppSettings) -> None:
+    await sessions.drop_session(pool, session_id, settings)
 
 
 @router.post("/sessions/{session_id}/reset", responses=NOT_FOUND)
@@ -136,5 +136,8 @@ def register_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def internal_error(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("unhandled error on %s %s", request.method, request.url.path)
+        path: str = request.scope["path"]
+        if session_id := request.path_params.get("session_id"):
+            path = path.replace(session_id, "{session_id}")  # a credential, so never logged
+        logger.exception("unhandled error on %s %s", request.method, path)
         return error(500, "internal_error", "Internal server error.")

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import re
 from collections.abc import Callable
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -48,11 +49,16 @@ def session_row_exists(admin_conn: psycopg.Connection, session_id: UUID) -> bool
 # ---------------------------------------------------------------- naming
 
 
-def test_names_are_derived_from_the_session_id() -> None:
-    session_id = UUID("12345678-1234-5678-1234-567812345678")
+def test_names_are_deterministic_and_depend_on_the_id_and_the_secret(settings: Settings) -> None:
+    session_id = uuid4()
+    other_secret = settings.model_copy(update={"server_secret": SecretStr("y" * 32)})
 
-    assert role_name(session_id) == "sb_12345678123456781234567812345678"
-    assert schema_name(session_id) == "sandbox_12345678123456781234567812345678"
+    assert re.fullmatch("sb_[0-9a-f]{32}", role_name(settings, session_id))
+    assert re.fullmatch("sandbox_[0-9a-f]{32}", schema_name(settings, session_id))
+    for name in (role_name, schema_name):
+        assert name(settings, session_id) == name(settings, session_id)
+        assert name(settings, session_id) != name(settings, uuid4())
+        assert name(settings, session_id) != name(other_secret, session_id)
 
 
 def test_role_password_is_deterministic_and_secret_dependent(settings: Settings) -> None:
@@ -94,7 +100,7 @@ async def test_create_provisions_a_restricted_login_role(
     row = admin_conn.execute(
         "SELECT rolcanlogin, rolsuper, rolcreaterole, rolcreatedb, rolbypassrls, rolconnlimit "
         "FROM pg_roles WHERE rolname = %s",
-        (role_name(session.id),),
+        (role_name(settings, session.id),),
     ).fetchone()
     assert row == (True, False, False, False, False, settings.role_connection_limit)
 
@@ -102,7 +108,7 @@ async def test_create_provisions_a_restricted_login_role(
         "SELECT g.rolname FROM pg_auth_members m "
         "JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles r ON r.oid = m.member "
         "WHERE r.rolname = %s",
-        (role_name(session.id),),
+        (role_name(settings, session.id),),
     ).fetchall()
     assert memberships == [("sandbox_users",)]
 
@@ -114,9 +120,9 @@ async def test_create_provisions_a_schema_owned_by_the_session_role(
 
     owner = admin_conn.execute(
         "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = %s",
-        (schema_name(session.id),),
+        (schema_name(settings, session.id),),
     ).fetchone()
-    assert owner == (role_name(session.id),)
+    assert owner == (role_name(settings, session.id),)
 
 
 async def test_session_role_logs_in_with_its_derived_password_and_settings(
@@ -126,7 +132,7 @@ async def test_session_role_logs_in_with_its_derived_password_and_settings(
 
     conn = connect_as_session(session.id)
 
-    assert conn.execute("SHOW search_path").fetchone() == (schema_name(session.id),)
+    assert conn.execute("SHOW search_path").fetchone() == (schema_name(settings, session.id),)
     # pg_settings reports these in their base unit (ms); SHOW would round "2000ms" to "2s".
     timeouts: dict[str, str] = dict(
         conn.execute(
@@ -150,7 +156,7 @@ async def test_session_role_creates_objects_in_its_own_schema(
 
     assert conn.execute(
         "SELECT schemaname FROM pg_tables WHERE tablename = 'books'"
-    ).fetchone() == (schema_name(session.id),)
+    ).fetchone() == (schema_name(settings, session.id),)
 
 
 async def test_wrong_password_is_rejected(pool: AdminPool, settings: Settings) -> None:
@@ -158,7 +164,9 @@ async def test_wrong_password_is_rejected(pool: AdminPool, settings: Settings) -
     wrong = settings.model_copy(update={"server_secret": SecretStr("z" * 32)})
 
     with pytest.raises(psycopg.OperationalError):
-        psycopg.connect(settings.conninfo(role_name(session.id), role_password(wrong, session.id)))
+        psycopg.connect(
+            settings.conninfo(role_name(settings, session.id), role_password(wrong, session.id))
+        )
 
 
 async def test_create_fails_when_active_session_cap_is_reached(
@@ -251,14 +259,14 @@ async def test_sessions_cannot_read_or_write_each_other(
     bob = await sessions.create_session(pool, settings)
     connect_as_session(alice.id).execute("CREATE TABLE secrets (v text)")
     bob_conn = connect_as_session(bob.id)
-    alice_table = sql.Identifier(schema_name(alice.id), "secrets")
+    alice_table = sql.Identifier(schema_name(settings, alice.id), "secrets")
 
     with pytest.raises(errors.InsufficientPrivilege):
         bob_conn.execute(sql.SQL("SELECT * FROM {}").format(alice_table))
     with pytest.raises(errors.InsufficientPrivilege):
         bob_conn.execute(
             sql.SQL("CREATE TABLE {} (v text)").format(
-                sql.Identifier(schema_name(alice.id), "intruder")
+                sql.Identifier(schema_name(settings, alice.id), "intruder")
             )
         )
 
@@ -332,13 +340,13 @@ async def test_runner_connection_logs_in_as_the_session_role_with_pinned_setting
 
     async with await connect_runner(settings, session.id) as conn:
         cur = await conn.execute("SELECT current_user, session_user")
-        assert await cur.fetchone() == (role_name(session.id),) * 2
+        assert await cur.fetchone() == (role_name(settings, session.id),) * 2
         assert conn.autocommit is False
         assert await runner_settings(conn) == {
             "statement_timeout": str(settings.statement_timeout_ms),
             "lock_timeout": str(settings.lock_timeout_ms),
             "idle_in_transaction_session_timeout": str(settings.idle_in_transaction_timeout_ms),
-            "search_path": schema_name(session.id),
+            "search_path": schema_name(settings, session.id),
         }
 
 
@@ -358,7 +366,7 @@ async def test_runner_settings_ignore_role_settings_changed_by_the_sandbox(
             "statement_timeout": str(settings.statement_timeout_ms),
             "lock_timeout": str(settings.lock_timeout_ms),
             "idle_in_transaction_session_timeout": str(settings.idle_in_transaction_timeout_ms),
-            "search_path": schema_name(session.id),
+            "search_path": schema_name(settings, session.id),
         }
 
 
@@ -447,7 +455,7 @@ async def test_reset_removes_all_objects_and_keeps_the_session_usable(
     conn = connect_as_session(session.id)
     assert conn.execute(
         "SELECT count(*) FROM pg_class WHERE relnamespace = %s::regnamespace",
-        (schema_name(session.id),),
+        (schema_name(settings, session.id),),
     ).fetchone() == (0,)
     conn.execute("CREATE TABLE a (id int)")  # still owns its schema
 
@@ -468,13 +476,13 @@ async def test_reset_restores_the_role_settings(
 
     rows = admin_conn.execute(
         "SELECT setdatabase, setconfig FROM pg_db_role_setting WHERE setrole = %s::regrole",
-        (role_name(session.id),),
+        (role_name(settings, session.id),),
     ).fetchall()
     assert len(rows) == 1
     database, config = rows[0]
     assert database == 0  # no per-database overrides survive
     assert set(config) == {
-        f"search_path={schema_name(session.id)}",
+        f"search_path={schema_name(settings, session.id)}",
         f"statement_timeout={settings.statement_timeout_ms}ms",
         f"lock_timeout={settings.lock_timeout_ms}ms",
     }
@@ -498,10 +506,10 @@ async def test_drop_removes_role_schema_and_row(
     with connect_as_session(session.id) as conn:
         conn.execute("CREATE TABLE t (id int)")
 
-    await sessions.drop_session(pool, session.id)
+    await sessions.drop_session(pool, session.id, settings)
 
-    assert not role_exists(admin_conn, role_name(session.id))
-    assert not schema_exists(admin_conn, schema_name(session.id))
+    assert not role_exists(admin_conn, role_name(settings, session.id))
+    assert not schema_exists(admin_conn, schema_name(settings, session.id))
     assert not session_row_exists(admin_conn, session.id)
 
 
@@ -511,15 +519,15 @@ async def test_drop_terminates_open_connections_of_the_session(
     session = await sessions.create_session(pool, settings)
     conn = connect_as_session(session.id)
 
-    await sessions.drop_session(pool, session.id)
+    await sessions.drop_session(pool, session.id, settings)
 
     with pytest.raises(psycopg.OperationalError):
         conn.execute("SELECT 1")
 
 
-async def test_drop_unknown_session_raises(pool: AdminPool) -> None:
+async def test_drop_unknown_session_raises(pool: AdminPool, settings: Settings) -> None:
     with pytest.raises(SessionNotFound):
-        await sessions.drop_session(pool, uuid4())
+        await sessions.drop_session(pool, uuid4(), settings)
 
 
 # ---------------------------------------------------------------- reaper
@@ -532,13 +540,13 @@ async def test_reap_drops_expired_sessions_only(
     active = await sessions.create_session(pool, settings)
     expire(admin_conn, expired.id)
 
-    dropped = await sessions.reap_once(pool)
+    dropped = await sessions.reap_once(pool, settings)
 
     assert dropped == 1
-    assert not role_exists(admin_conn, role_name(expired.id))
-    assert not schema_exists(admin_conn, schema_name(expired.id))
+    assert not role_exists(admin_conn, role_name(settings, expired.id))
+    assert not schema_exists(admin_conn, schema_name(settings, expired.id))
     assert not session_row_exists(admin_conn, expired.id)
-    assert role_exists(admin_conn, role_name(active.id))
+    assert role_exists(admin_conn, role_name(settings, active.id))
     assert session_row_exists(admin_conn, active.id)
 
 
@@ -548,21 +556,21 @@ async def test_reap_sweeps_orphaned_roles_and_schemas(
     active = await sessions.create_session(pool, settings)
     orphan_role, orphan_schema = uuid4(), uuid4()
     admin_conn.execute(
-        sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role_name(orphan_role)))
+        sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role_name(settings, orphan_role)))
     )
     admin_conn.execute(
-        sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema_name(orphan_schema)))
+        sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema_name(settings, orphan_schema)))
     )
     admin_conn.execute("CREATE SCHEMA unrelated_schema")
     try:
-        dropped = await sessions.reap_once(pool)
+        dropped = await sessions.reap_once(pool, settings)
 
         assert dropped == 2
-        assert not role_exists(admin_conn, role_name(orphan_role))
-        assert not schema_exists(admin_conn, schema_name(orphan_schema))
+        assert not role_exists(admin_conn, role_name(settings, orphan_role))
+        assert not schema_exists(admin_conn, schema_name(settings, orphan_schema))
         assert schema_exists(admin_conn, "unrelated_schema")
-        assert role_exists(admin_conn, role_name(active.id))
-        assert schema_exists(admin_conn, schema_name(active.id))
+        assert role_exists(admin_conn, role_name(settings, active.id))
+        assert schema_exists(admin_conn, schema_name(settings, active.id))
     finally:
         admin_conn.execute("DROP SCHEMA IF EXISTS unrelated_schema")
 
@@ -587,9 +595,9 @@ async def test_reap_drops_an_expired_row_whose_role_and_schema_are_gone(
 async def test_reap_never_mistakes_a_session_being_created_for_an_orphan(
     pool: AdminPool, settings: Settings, admin_conn: psycopg.Connection
 ) -> None:
-    created, *dropped = await asyncio.gather(
+    created, dropped = await asyncio.gather(
         asyncio.gather(*(sessions.create_session(pool, settings) for _ in range(10))),
-        *(sessions.reap_once(pool, settings) for _ in range(10)),
+        asyncio.gather(*(sessions.reap_once(pool, settings) for _ in range(10))),
     )
 
     assert dropped == [0] * 10

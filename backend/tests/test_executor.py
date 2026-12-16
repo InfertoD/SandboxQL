@@ -58,9 +58,10 @@ async def wait_until(condition: Callable[[], bool], message: str) -> None:
         await asyncio.sleep(0.02)
 
 
-def open_connections(admin_conn: psycopg.Connection, session_id: UUID) -> int:
+def open_connections(admin_conn: psycopg.Connection, sandbox: Sandbox) -> int:
     row = admin_conn.execute(
-        "SELECT count(*) FROM pg_stat_activity WHERE usename = %s", (role_name(session_id),)
+        "SELECT count(*) FROM pg_stat_activity WHERE usename = %s",
+        (role_name(sandbox.settings, sandbox.id),),
     ).fetchone()
     assert row is not None
     return int(row[0])
@@ -334,8 +335,8 @@ async def test_error_with_non_ascii_text_is_reported(sandbox: Sandbox) -> None:
 async def test_user_sql_runs_as_the_session_role(sandbox: Sandbox) -> None:
     (result,) = await sandbox.ok("SELECT current_user, session_user, current_schema()")
 
-    role = role_name(sandbox.id)
-    assert result.rows == [[role, role, schema_name(sandbox.id)]]
+    role = role_name(sandbox.settings, sandbox.id)
+    assert result.rows == [[role, role, schema_name(sandbox.settings, sandbox.id)]]
 
 
 async def test_other_sandboxes_and_app_data_are_unreachable(
@@ -343,7 +344,7 @@ async def test_other_sandboxes_and_app_data_are_unreachable(
 ) -> None:
     other = await sessions.create_session(pool, settings)
     targets = [
-        f"CREATE TABLE {schema_name(other.id)}.intruder (id int)",
+        f"CREATE TABLE {schema_name(sandbox.settings, other.id)}.intruder (id int)",
         "SELECT * FROM app.sandbox_sessions",
         "CREATE TABLE public.x (id int)",
         "CREATE TEMP TABLE x (id int)",
@@ -379,7 +380,7 @@ async def test_backstop_stops_a_query_the_database_timeout_missed(
     assert response.error.category == "timeout"
     assert response.error.statement_index == 0
     await wait_until(
-        lambda: open_connections(admin_conn, sandbox.id) == 0, "query kept running in PostgreSQL"
+        lambda: open_connections(admin_conn, sandbox) == 0, "query kept running in PostgreSQL"
     )
     assert await sandbox.scalar("SELECT 1") == 1
 
@@ -473,7 +474,7 @@ async def shadowed_runner(sandbox: Sandbox) -> AsyncIterator[psycopg.AsyncConnec
             ("pg_total_relation_size(regclass) RETURNS int8", "SELECT 0::int8"),
             ("format_type(int, int) RETURNS text", "SELECT 'fake'"),
         ]:
-            await conn.execute(f"CREATE FUNCTION {signature} LANGUAGE sql AS $${body}$$")  # type: ignore[arg-type]
+            await conn.execute(f"CREATE FUNCTION {signature} LANGUAGE sql AS $${body}$$")
         cur = await conn.execute("SELECT current_schema()")
         row = await cur.fetchone()
         assert row is not None
@@ -487,7 +488,7 @@ async def test_usage_ignores_shadowed_catalog_names(
 ) -> None:
     await shadowed_runner.execute(FILL_BIG)
 
-    size, tables = await executor._usage(shadowed_runner, sandbox.id)
+    size, tables = await executor._usage(shadowed_runner, sandbox.settings, sandbox.id)
 
     assert size > 20_000_000
     assert tables == 2
@@ -585,9 +586,7 @@ async def test_connection_is_closed_after_every_run(
 ) -> None:
     await sandbox.run(sql)
 
-    await wait_until(
-        lambda: open_connections(admin_conn, sandbox.id) == 0, "runner connection leaked"
-    )
+    await wait_until(lambda: open_connections(admin_conn, sandbox) == 0, "runner connection leaked")
 
 
 async def test_parallel_runs_in_one_sandbox_all_succeed(sandbox: Sandbox) -> None:
@@ -608,9 +607,9 @@ async def test_dropping_the_session_during_a_run_is_reported_not_raised(
     run = asyncio.create_task(
         sandbox.run(SLOW_QUERY, statement_timeout_ms=10_000, backstop_timeout_ms=10_000)
     )
-    await wait_until(lambda: open_connections(admin_conn, sandbox.id) == 1, "run did not start")
+    await wait_until(lambda: open_connections(admin_conn, sandbox) == 1, "run did not start")
 
-    await sessions.drop_session(pool, sandbox.id)
+    await sessions.drop_session(pool, sandbox.id, sandbox.settings)
 
     response = await run
     assert response.error is not None
@@ -623,7 +622,7 @@ async def test_dropping_the_session_while_its_run_is_queued_is_session_not_found
     async with sandbox.limiter.slot(sandbox.id):
         queued = asyncio.create_task(sandbox.run("SELECT 1"))
         await asyncio.sleep(0.05)
-        await sessions.drop_session(pool, sandbox.id)
+        await sessions.drop_session(pool, sandbox.id, sandbox.settings)
 
     with pytest.raises(sessions.SessionNotFound):
         await queued

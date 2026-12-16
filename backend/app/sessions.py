@@ -1,10 +1,12 @@
 """Session lifecycle: one PostgreSQL role plus one schema per visitor (SPEC.md §6.1).
 
-create  -> role sb_<hex> (LOGIN, in sandbox_users) + schema sandbox_<hex> + session row
+create  -> role sb_<key> (LOGIN, in sandbox_users) + schema sandbox_<key> + session row
 touch   -> slide expires_at (idle TTL), capped by the max lifetime
 reset   -> drop and recreate the schema, keep the role
 drop    -> block logins, kill connections, drop schema + role + row
 reaper  -> drop expired sessions and any role/schema left without a session row
+
+<key> is derived from the session ID but does not reveal it, see db.sandbox_key().
 """
 
 import asyncio
@@ -19,11 +21,11 @@ from psycopg import AsyncConnection, sql
 from psycopg.rows import TupleRow, class_row
 
 from app.config import Settings
-from app.db import AdminPool, role_name, role_password, schema_name
+from app.db import AdminPool, role_name, role_password, sandbox_key, schema_name
 
 logger = logging.getLogger(__name__)
 
-HEX_ID = re.compile(r"[0-9a-f]{32}")
+SANDBOX_KEY = re.compile(r"[0-9a-f]{32}")
 
 
 class SessionNotFound(Exception):
@@ -47,8 +49,8 @@ SESSION_COLUMNS = "id, created_at, last_used_at, expires_at"
 
 async def create_session(pool: AdminPool, settings: Settings) -> Session:
     session_id = uuid4()
-    role = sql.Identifier(role_name(session_id))
-    schema = sql.Identifier(schema_name(session_id))
+    role = sql.Identifier(role_name(settings, session_id))
+    schema = sql.Identifier(schema_name(settings, session_id))
 
     async with pool.connection() as conn, conn.transaction():
         # Serializes creation so the cap cannot be raced. A table lock rather than an advisory
@@ -102,8 +104,8 @@ async def touch_session(pool: AdminPool, session_id: UUID, settings: Settings) -
 
 
 async def reset_session(pool: AdminPool, session_id: UUID, settings: Settings) -> Session:
-    schema = sql.Identifier(schema_name(session_id))
-    role = sql.Identifier(role_name(session_id))
+    schema = sql.Identifier(schema_name(settings, session_id))
+    role = sql.Identifier(role_name(settings, session_id))
 
     async with pool.connection() as conn, conn.transaction():
         session = await _touch(conn, session_id, settings)
@@ -120,57 +122,58 @@ async def reset_session(pool: AdminPool, session_id: UUID, settings: Settings) -
         return session
 
 
-async def drop_session(pool: AdminPool, session_id: UUID) -> None:
+async def drop_session(pool: AdminPool, session_id: UUID, settings: Settings) -> None:
     """Drop a session immediately, whether or not it has already expired."""
     async with pool.connection() as conn:
         cur = await conn.execute("SELECT 1 FROM app.sandbox_sessions WHERE id = %s", (session_id,))
         if await cur.fetchone() is None:
             raise SessionNotFound
-        await _drop_sandbox(conn, session_id.hex)
+        await _drop_sandbox(conn, sandbox_key(settings, session_id), session_id)
 
 
-async def reap_once(pool: AdminPool) -> int:
+async def reap_once(pool: AdminPool, settings: Settings) -> int:
     """Drop expired sessions and orphans (a sandbox role or schema with no session row, e.g.
     after a crash). Returns how many sandboxes were dropped."""
     async with pool.connection() as conn:
+        # The order matters. A session's role, schema and row are committed together, so every
+        # live sandbox found here has its row by the time the rows are read. The other way
+        # round, a session created in between would look like an orphan.
         cur = await conn.execute(
             """
-            SELECT replace(id::text, '-', '') FROM app.sandbox_sessions
-            WHERE expires_at <= now()
+            SELECT substring(nspname FROM 9) FROM pg_namespace
+            WHERE nspname ~ '^sandbox_[0-9a-f]{32}$'
             UNION
-            (
-                SELECT substring(nspname FROM 9) FROM pg_namespace
-                WHERE nspname ~ '^sandbox_[0-9a-f]{32}$'
-                UNION
-                SELECT substring(rolname FROM 4) FROM pg_roles
-                WHERE rolname ~ '^sb_[0-9a-f]{32}$'
-                EXCEPT
-                SELECT replace(id::text, '-', '') FROM app.sandbox_sessions
-            )
+            SELECT substring(rolname FROM 4) FROM pg_roles
+            WHERE rolname ~ '^sb_[0-9a-f]{32}$'
             """
         )
-        hex_ids = [hex_id for (hex_id,) in await cur.fetchall()]
+        found = {key for (key,) in await cur.fetchall()}
+        cur = await conn.execute("SELECT id, expires_at <= now() FROM app.sandbox_sessions")
+        rows = [(sandbox_key(settings, id_), id_, expired) for id_, expired in await cur.fetchall()]
+
+        to_drop: list[tuple[str, UUID | None]] = [(key, id_) for key, id_, exp in rows if exp]
+        to_drop += [(key, None) for key in found - {key for key, _, _ in rows}]
 
         dropped = 0
-        for hex_id in hex_ids:
+        for key, session_id in to_drop:
             try:
-                await _drop_sandbox(conn, hex_id)
+                await _drop_sandbox(conn, key, session_id)
                 dropped += 1
             except Exception:
-                logger.exception("failed to drop sandbox %s", hex_id)
+                logger.exception("failed to drop sandbox_%s", key)
         return dropped
 
 
-async def run_reaper(pool: AdminPool, interval_seconds: float) -> None:
+async def run_reaper(pool: AdminPool, settings: Settings) -> None:
     """Background task started from the app lifespan; runs until cancelled."""
     while True:
         try:
-            dropped = await reap_once(pool)
+            dropped = await reap_once(pool, settings)
             if dropped:
                 logger.info("reaper dropped %d sandbox(es)", dropped)
         except Exception:
             logger.exception("reaper iteration failed")
-        await asyncio.sleep(interval_seconds)
+        await asyncio.sleep(settings.reaper_interval_seconds)
 
 
 # ---------------------------------------------------------------- helpers
@@ -192,9 +195,9 @@ async def _apply_role_settings(
 ) -> None:
     """Role defaults for direct logins. Runner connections also pin these (and more) through
     startup options, which take precedence, see db.runner_options()."""
-    role = sql.Identifier(role_name(session_id))
+    role = sql.Identifier(role_name(settings, session_id))
     for setting, value in (
-        ("search_path", sql.Identifier(schema_name(session_id))),
+        ("search_path", sql.Identifier(schema_name(settings, session_id))),
         ("statement_timeout", sql.Literal(f"{settings.statement_timeout_ms}ms")),
         ("lock_timeout", sql.Literal(f"{settings.lock_timeout_ms}ms")),
     ):
@@ -218,12 +221,12 @@ async def _touch(conn: AsyncConnection[TupleRow], session_id: UUID, settings: Se
     )
 
 
-async def _drop_sandbox(conn: AsyncConnection[TupleRow], hex_id: str) -> None:
-    """Remove everything that belongs to one sandbox. Safe to call on partial leftovers."""
-    if not HEX_ID.fullmatch(hex_id):
-        raise ValueError(f"invalid sandbox id: {hex_id!r}")
-    session_id = UUID(hex=hex_id)
-    role_str = role_name(session_id)
+async def _drop_sandbox(conn: AsyncConnection[TupleRow], key: str, session_id: UUID | None) -> None:
+    """Remove everything that belongs to one sandbox. Safe to call on partial leftovers.
+    Orphans have no session row, so no `session_id` either."""
+    if not SANDBOX_KEY.fullmatch(key):
+        raise ValueError(f"invalid sandbox key: {key!r}")
+    role_str = f"sb_{key}"
     role = sql.Identifier(role_str)
 
     cur = await conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role_str,))
@@ -238,11 +241,10 @@ async def _drop_sandbox(conn: AsyncConnection[TupleRow], hex_id: str) -> None:
 
     async with conn.transaction():
         await conn.execute(
-            sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
-                sql.Identifier(schema_name(session_id))
-            )
+            sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(f"sandbox_{key}"))
         )
         if role_exists:
             await conn.execute(sql.SQL("DROP OWNED BY {}").format(role))
             await conn.execute(sql.SQL("DROP ROLE {}").format(role))
-        await conn.execute("DELETE FROM app.sandbox_sessions WHERE id = %s", (session_id,))
+        if session_id:
+            await conn.execute("DELETE FROM app.sandbox_sessions WHERE id = %s", (session_id,))

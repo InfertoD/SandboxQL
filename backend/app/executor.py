@@ -231,7 +231,9 @@ def _cell(value: object, max_chars: int) -> CellValue:
 # may create its own `pg_class`, and it must never be read instead of the real one.
 
 
-async def _usage(conn: AsyncConnection[TupleRow], session_id: UUID) -> tuple[int, int]:
+async def _usage(
+    conn: AsyncConnection[TupleRow], settings: Settings, session_id: UUID
+) -> tuple[int, int]:
     """Bytes stored (with indexes and TOAST) and number of tables in the sandbox."""
     cur = await conn.execute(
         """
@@ -244,7 +246,7 @@ async def _usage(conn: AsyncConnection[TupleRow], session_id: UUID) -> tuple[int
         FROM pg_catalog.pg_class
         WHERE relnamespace = %s::pg_catalog.regnamespace AND relkind IN ('r', 'p', 'm', 'S')
         """,
-        (schema_name(session_id),),
+        (schema_name(settings, session_id),),
     )
     row = await cur.fetchone()
     assert row is not None
@@ -255,7 +257,7 @@ async def _check_storage(
     conn: AsyncConnection[TupleRow], settings: Settings, session_id: UUID
 ) -> int:
     """Raise if the sandbox stores too much. Returns its number of tables."""
-    size, tables = await _usage(conn, session_id)
+    size, tables = await _usage(conn, settings, session_id)
     if size > settings.schema_quota_bytes:
         megabytes = settings.schema_quota_bytes / 1024 / 1024
         raise QuotaExceeded(f"The sandbox can store at most {megabytes:g} MB.")
@@ -281,16 +283,16 @@ async def _roll_back(conn: AsyncConnection[TupleRow], settings: Settings, sessio
         async with asyncio.timeout(settings.backstop_timeout_ms / 1000):
             await conn.rollback()
             await conn.set_autocommit(True)
-            size, _ = await _usage(conn, session_id)
+            size, _ = await _usage(conn, settings, session_id)
             if size <= settings.schema_quota_bytes:
                 return
             cur = await conn.execute(
                 "SELECT relname FROM pg_catalog.pg_class "
                 "WHERE relnamespace = %s::pg_catalog.regnamespace AND relkind IN ('r', 'm')",
-                (schema_name(session_id),),
+                (schema_name(settings, session_id),),
             )
             for (table,) in await cur.fetchall():
-                name = sql.Identifier(schema_name(session_id), table)
+                name = sql.Identifier(schema_name(settings, session_id), table)
                 await conn.execute(sql.SQL("VACUUM (FULL) {}").format(name))
     except (psycopg.Error, TimeoutError) as exc:
         # E.g. the session was dropped mid-run. Closing the connection rolls back anyway.

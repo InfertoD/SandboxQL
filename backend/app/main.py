@@ -23,7 +23,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings = settings
         app.state.pool = pool
         app.state.limiter = RunLimiter(settings.max_concurrent_runs)
-        reaper = asyncio.create_task(sessions.run_reaper(pool, settings.reaper_interval_seconds))
+        reaper = asyncio.create_task(sessions.run_reaper(pool, settings))
         try:
             yield
         finally:

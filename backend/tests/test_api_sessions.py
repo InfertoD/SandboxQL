@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 
+from app.config import Settings
 from app.db import role_name
 
 pytestmark = pytest.mark.usefixtures("clean_sandboxes")
@@ -131,7 +132,7 @@ def test_capacity_reached_is_503_with_api_error(make_client: Callable[..., TestC
 
 
 def test_background_reaper_drops_expired_sessions(
-    make_client: Callable[..., TestClient], admin_conn: psycopg.Connection
+    make_client: Callable[..., TestClient], settings: Settings, admin_conn: psycopg.Connection
 ) -> None:
     client = make_client(reaper_interval_seconds=0.1)
     session_id = UUID(create(client))
@@ -143,7 +144,7 @@ def test_background_reaper_drops_expired_sessions(
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         query = "SELECT 1 FROM pg_roles WHERE rolname = %s"
-        if admin_conn.execute(query, (role_name(session_id),)).fetchone() is None:
+        if admin_conn.execute(query, (role_name(settings, session_id),)).fetchone() is None:
             break
         time.sleep(0.05)
     else:
