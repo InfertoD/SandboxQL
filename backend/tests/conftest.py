@@ -1,6 +1,7 @@
 """Shared fixtures. Tests run against a real PostgreSQL 16 (the `db-test` compose service)."""
 
 from collections.abc import AsyncIterator, Callable, Iterator
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
@@ -9,9 +10,12 @@ import pytest
 from fastapi.testclient import TestClient
 from psycopg import sql
 
+from app import executor, sessions
 from app.config import Settings
 from app.db import AdminPool, create_admin_pool, role_name, role_password
+from app.executor import RunLimiter
 from app.main import create_app
+from app.models import ExecuteResponse, StatementResult
 
 SANDBOX_SCHEMA_PATTERN = "^sandbox_[0-9a-f]{32}$"
 SANDBOX_ROLE_PATTERN = "^sb_[0-9a-f]{32}$"
@@ -68,6 +72,36 @@ def clean_sandboxes(admin_conn: psycopg.Connection) -> Iterator[None]:
     drop_all_sandboxes(admin_conn)
     yield
     drop_all_sandboxes(admin_conn)
+
+
+@dataclass
+class Sandbox:
+    """One session, with the pieces needed to run SQL in it the way the API does."""
+
+    id: UUID
+    pool: AdminPool
+    settings: Settings
+    limiter: RunLimiter
+
+    async def run(self, sql: str, **overrides: Any) -> ExecuteResponse:
+        settings = self.settings.model_copy(update=overrides)
+        return await executor.run_sql(self.pool, settings, self.limiter, self.id, sql)
+
+    async def ok(self, sql: str, **overrides: Any) -> list[StatementResult]:
+        """Run SQL that must succeed and return its statement results."""
+        response = await self.run(sql, **overrides)
+        assert response.error is None
+        assert response.committed
+        return response.results
+
+    async def scalar(self, sql: str) -> object:
+        return (await self.ok(sql))[0].rows[0][0]
+
+
+@pytest.fixture
+async def sandbox(pool: AdminPool, settings: Settings) -> Sandbox:
+    session = await sessions.create_session(pool, settings)
+    return Sandbox(session.id, pool, settings, RunLimiter(settings.max_concurrent_runs))
 
 
 @pytest.fixture
