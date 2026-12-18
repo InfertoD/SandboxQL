@@ -139,6 +139,11 @@ Files involved: `backend/app/introspection.py`, `backend/app/api.py`, `backend/a
 - `GET /api/sessions/{id}` deliberately does not extend the TTL; only `/execute` does.
 - `.mcp.json` is the user's local file. It is untracked and untouched; the user has not said whether to ignore it.
 - Design limitations to be documented in the README are listed in `SPEC.md` §10.
+- **Phase 4 review notes (fix in Phase 5):**
+  - `test_schema_answers_busy_at_once_when_every_permit_is_taken` would hang instead of failing if the "don't wait" check in `GET /schema` regressed: the sync `client.get` waits for the held permit. The unit test `test_without_waiting_a_read_gives_up_at_once_when_no_permit_is_free` still catches it. Fix: send the request through a thread and use `result(timeout=2)`.
+  - `MAX_CONCURRENT_INTROSPECTIONS` has no upper bound relative to the admin pool size (10): a value of 10 or more silently removes the protection. Fix: a validator, or a note in SPEC §7 (SPEC changes need the user's approval).
+  - The `/reset` fallback catches only `SchemaBusy`: any other read error after a successful reset still returns 500. Fix: catch `Exception`, as `executor._load_schema` does.
+  - The `Sandbox` test fixture (`tests/conftest.py`) uses `asyncio.Semaphore(3)` instead of `settings.max_concurrent_introspections`.
 
 ## 6. Next Steps
 
