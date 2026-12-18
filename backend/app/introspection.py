@@ -35,8 +35,6 @@ from app.models import (
 )
 from app.sessions import SessionNotFound
 
-READ_ATTEMPTS = 2
-
 # Partitioned tables (p) are tables too.
 RELATION_KINDS: dict[str, TableKind] = {"r": "table", "p": "table", "v": "view"}
 CONSTRAINT_TYPES: dict[str, ConstraintKind] = {
@@ -108,17 +106,20 @@ class SchemaBusy(Exception):
 async def load_schema(pool: AdminPool, settings: Settings, session_id: UUID) -> SchemaTree:
     """The sandbox's committed tables and views. Raises SessionNotFound if its schema does not
     exist, and SchemaBusy if a lock held by another transaction does not clear within 1 s."""
-    schema = schema_name(settings, session_id)
-    async with pool.connection() as conn:
-        for attempt in range(1, READ_ATTEMPTS + 1):
-            try:
-                return await _read(conn, schema)
-            except errors.LockNotAvailable:
-                raise SchemaBusy from None
-            except errors.InternalError_ as exc:
-                if attempt == READ_ATTEMPTS or "cache lookup failed" not in str(exc):
-                    raise
-    raise AssertionError("unreachable")
+    try:
+        async with pool.connection() as conn:
+            return await _read_with_retry(conn, schema_name(settings, session_id))
+    except errors.LockNotAvailable:
+        raise SchemaBusy from None
+
+
+async def _read_with_retry(conn: AsyncConnection[TupleRow], schema: str) -> SchemaTree:
+    try:
+        return await _read(conn, schema)
+    except errors.InternalError_ as exc:
+        if "cache lookup failed" not in str(exc):
+            raise
+    return await _read(conn, schema)  # a table was dropped during the read; once more
 
 
 async def _read(conn: AsyncConnection[TupleRow], schema: str) -> SchemaTree:

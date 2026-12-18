@@ -249,7 +249,8 @@ def _changes_schema(node: ast.Node) -> bool:
         case ast.SelectStmt():
             return _select_into(node)
         case ast.CreateTableAsStmt():
-            return bool(node.objtype == ObjectType.OBJECT_TABLE)  # not a materialized view
+            # Not a materialized view. bool() only for mypy: pglast attributes are untyped (Any).
+            return bool(node.objtype == ObjectType.OBJECT_TABLE)
     return not isinstance(node, DATA_ONLY_STATEMENTS)
 
 
