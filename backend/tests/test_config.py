@@ -1,3 +1,5 @@
+from ipaddress import ip_address
+
 import pytest
 
 from app.config import Settings
@@ -125,3 +127,41 @@ def test_max_concurrent_introspections_must_be_at_least_one() -> None:
     """With 0, GET /schema could never succeed and every refresh after DDL would hang."""
     with pytest.raises(ValueError):
         Settings.from_env({**VALID_ENV, "MAX_CONCURRENT_INTROSPECTIONS": "0"})
+
+
+def test_http_edge_limit_defaults_match_the_spec() -> None:
+    """SPEC §7: 10 sessions per hour and 30 runs per minute per IP. The body limit must fit the
+    longest allowed SQL even when every character is JSON-escaped (test_api_limits.py)."""
+    settings = Settings.from_env(VALID_ENV)
+
+    assert settings.rate_limit_create_per_hour == 10
+    assert settings.rate_limit_execute_per_minute == 30
+    assert settings.max_body_bytes == 256 * 1024
+    assert settings.trusted_proxies == frozenset()
+
+
+def test_trusted_proxies_are_a_comma_separated_list_of_addresses() -> None:
+    settings = Settings.from_env({**VALID_ENV, "TRUSTED_PROXIES": "10.0.0.1, fd00::1"})
+
+    assert settings.trusted_proxies == frozenset({ip_address("10.0.0.1"), ip_address("fd00::1")})
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("not-an-ip", id="not-an-address"),
+        pytest.param("10.0.0.0/8", id="network-not-address"),
+    ],
+)
+def test_invalid_trusted_proxies_fail_fast(value: str) -> None:
+    """A typo here would silently trust nobody, or the wrong host, in production."""
+    with pytest.raises(ValueError):
+        Settings.from_env({**VALID_ENV, "TRUSTED_PROXIES": value})
+
+
+@pytest.mark.parametrize(
+    "name", ["RATE_LIMIT_CREATE_PER_HOUR", "RATE_LIMIT_EXECUTE_PER_MINUTE", "MAX_BODY_BYTES"]
+)
+def test_http_edge_limits_must_be_positive(name: str) -> None:
+    with pytest.raises(ValueError):
+        Settings.from_env({**VALID_ENV, name: "0"})
