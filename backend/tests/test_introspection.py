@@ -10,6 +10,10 @@ collation: "B" < "C" < "a"), independent of the database's locale; columns by po
 Locks: reading index definitions, CHECK and EXCLUDE definitions waits for another transaction's
 ACCESS EXCLUSIVE lock (for example an open ALTER TABLE). Introspection waits at most 1 s, then
 raises SchemaBusy. It never returns a partial or guessed tree (user decision, 2026-12-18).
+
+Concurrency: at most `max_concurrent_introspections` reads run at once, each holding an admin pool
+connection. `wait=False` (GET /schema) gives up at once with SchemaBusy when none is free;
+`wait=True` (refresh after /execute, /reset) waits for one.
 """
 
 import asyncio
@@ -18,11 +22,11 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
-from app.introspection import SchemaBusy, load_schema
 
 from app import sessions
 from app.config import Settings
 from app.db import AdminPool, schema_name
+from app.introspection import SchemaBusy, load_schema
 from app.models import (
     ColumnInfo,
     ConstraintInfo,
@@ -38,7 +42,9 @@ pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("clean_sandboxes")]
 
 
 async def tree_of(sandbox: Sandbox) -> SchemaTree:
-    return await load_schema(sandbox.pool, sandbox.settings, sandbox.id)
+    return await load_schema(
+        sandbox.pool, sandbox.settings, sandbox.id, sandbox.introspection_permits, wait=True
+    )
 
 
 def table(tree: SchemaTree, name: str) -> TableInfo:
@@ -522,6 +528,44 @@ async def test_self_referencing_foreign_key(sandbox: Sandbox) -> None:
     )
 
 
+async def test_foreign_keys_involving_partitioned_tables_are_listed_once(
+    sandbox: Sandbox,
+) -> None:
+    """PostgreSQL keeps hidden copies of an FK: one per partition of a referenced partitioned table
+    (`c_pid_fkey1` on `c`, pointing at `p1`). Only the FK the user declared is shown. A partition's
+    own copy of an FK declared on its parent (`q_k_fkey` on `q1`) is a real constraint of `q1`."""
+    await sandbox.ok(
+        "CREATE TABLE p (id int PRIMARY KEY) PARTITION BY RANGE (id);"
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);"
+        "CREATE TABLE c (pid int REFERENCES p);"
+        "CREATE TABLE q (k int) PARTITION BY RANGE (k);"
+        "CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10);"
+        "ALTER TABLE q ADD FOREIGN KEY (k) REFERENCES p"
+    )
+
+    tree = await tree_of(sandbox)
+
+    assert table(tree, "c").constraints == [
+        ConstraintInfo(
+            name="c_pid_fkey",
+            type="foreign_key",
+            columns=["pid"],
+            definition="FOREIGN KEY (pid) REFERENCES p(id)",
+            references=ForeignKeyTarget(table="p", columns=["id"]),
+        )
+    ]
+    for name in ("q", "q1"):
+        assert table(tree, name).constraints == [
+            ConstraintInfo(
+                name="q_k_fkey",
+                type="foreign_key",
+                columns=["k"],
+                definition="FOREIGN KEY (k) REFERENCES p(id)",
+                references=ForeignKeyTarget(table="p", columns=["id"]),
+            )
+        ], name
+
+
 async def test_foreign_key_follows_a_renamed_target(sandbox: Sandbox) -> None:
     await sandbox.ok(
         "CREATE TABLE authors (id int PRIMARY KEY);"
@@ -608,7 +652,7 @@ async def test_unknown_session_raises_session_not_found(
 ) -> None:
     """Its schema does not exist: never an empty tree, which would look like a valid sandbox."""
     with pytest.raises(SessionNotFound):
-        await load_schema(pool, settings, uuid4())
+        await load_schema(pool, settings, uuid4(), asyncio.Semaphore(1), wait=True)
 
 
 async def test_dropped_session_raises_session_not_found(sandbox: Sandbox) -> None:
@@ -690,3 +734,35 @@ async def test_locked_table_raises_schema_busy_instead_of_waiting(
         raise psycopg.Rollback  # leave the transaction without committing it
 
     assert await tree_of(sandbox) == LOCK_SENSITIVE_TREE
+
+
+# ---------------------------------------------------------------- concurrency limit
+
+
+async def test_without_waiting_a_read_gives_up_at_once_when_no_permit_is_free(
+    sandbox: Sandbox,
+) -> None:
+    """GET /schema must never queue up admin pool connections behind a lock (SPEC §7)."""
+    permits = asyncio.Semaphore(1)
+
+    async with permits, asyncio.timeout(0.5):
+        with pytest.raises(SchemaBusy):
+            await load_schema(sandbox.pool, sandbox.settings, sandbox.id, permits, wait=False)
+
+    assert not permits.locked()  # nothing was taken by the refused read
+
+
+async def test_waiting_read_runs_once_a_permit_is_free(sandbox: Sandbox) -> None:
+    permits = asyncio.Semaphore(1)
+    await permits.acquire()
+
+    read = asyncio.create_task(
+        load_schema(sandbox.pool, sandbox.settings, sandbox.id, permits, wait=True)
+    )
+    await asyncio.sleep(0.3)
+    assert not read.done()
+    permits.release()
+
+    async with asyncio.timeout(3):
+        assert await read == SchemaTree(tables=[])
+    assert not permits.locked()  # the permit is given back

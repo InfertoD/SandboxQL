@@ -625,7 +625,11 @@ async def test_reset_at_any_moment_of_a_run_stops_it_and_empties_the_sandbox(
 
         async with asyncio.timeout(3):
             await executor.reset_sandbox(
-                sandbox.pool, sandbox.settings, sandbox.limiter, sandbox.id
+                sandbox.pool,
+                sandbox.settings,
+                sandbox.limiter,
+                sandbox.id,
+                sandbox.introspection_permits,
             )
             response = await run
 
@@ -662,7 +666,11 @@ async def test_reset_does_not_wait_for_a_run_that_has_no_slot_yet(sandbox: Sandb
 
         async with asyncio.timeout(3):
             await executor.reset_sandbox(
-                sandbox.pool, sandbox.settings, sandbox.limiter, sandbox.id
+                sandbox.pool,
+                sandbox.settings,
+                sandbox.limiter,
+                sandbox.id,
+                sandbox.introspection_permits,
             )
 
     assert (await queued).committed
@@ -675,7 +683,13 @@ async def test_resets_at_the_same_time_all_succeed(sandbox: Sandbox) -> None:
     async with asyncio.timeout(4):
         await asyncio.gather(
             *(
-                executor.reset_sandbox(sandbox.pool, sandbox.settings, sandbox.limiter, sandbox.id)
+                executor.reset_sandbox(
+                    sandbox.pool,
+                    sandbox.settings,
+                    sandbox.limiter,
+                    sandbox.id,
+                    sandbox.introspection_permits,
+                )
                 for _ in range(3)
             )
         )
@@ -686,7 +700,9 @@ async def test_resets_at_the_same_time_all_succeed(sandbox: Sandbox) -> None:
 
 async def test_resetting_an_unknown_session_is_session_not_found(sandbox: Sandbox) -> None:
     with pytest.raises(sessions.SessionNotFound):
-        await executor.reset_sandbox(sandbox.pool, sandbox.settings, sandbox.limiter, uuid4())
+        await executor.reset_sandbox(
+            sandbox.pool, sandbox.settings, sandbox.limiter, uuid4(), sandbox.introspection_permits
+        )
 
 
 async def is_blocked(limiter: RunLimiter, session_id: UUID) -> bool:

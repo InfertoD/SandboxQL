@@ -12,19 +12,30 @@ User decisions (2026-12-18):
 - `schema_stale` tells the two meanings of `schema: null` apart: it is true only when committed
   statements changed the structure but the tree could not be loaded, so the client must call
   GET /schema. In every other case it is false.
+- At most MAX_CONCURRENT_INTROSPECTIONS schema reads run at once, so that GET /schema on a locked
+  sandbox cannot fill the admin pool. GET /schema answers 503 `schema_busy` at once when none is
+  free; the refresh after /execute and /reset wait for one.
+- /reset never fails after the reset happened: a reset sandbox is empty, so if its tree cannot be
+  read, the empty tree is returned.
 """
 
+import asyncio
 import logging
-from collections.abc import Callable
-from typing import Any, NoReturn
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from typing import Any, NoReturn, cast
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pglast import ast, parse_sql
 
 from app import validation
+from app.introspection import SchemaBusy
 
 pytestmark = pytest.mark.usefixtures("clean_sandboxes")
 
@@ -43,6 +54,23 @@ def execute(client: TestClient, session_url: str, sql: str) -> dict[str, Any]:
 
 def session_id_of(session_url: str) -> UUID:
     return UUID(session_url.rsplit("/", 1)[1])
+
+
+@contextmanager
+def every_introspection_permit_taken(client: TestClient) -> Iterator[None]:
+    """Hold all of the app's schema-read permits, as concurrent reads would. Acquired and released
+    on the app's own event loop."""
+    permits = cast(asyncio.Semaphore, cast(FastAPI, client.app).state.introspection_permits)
+    assert client.portal is not None
+    taken = 0
+    while not permits.locked():
+        client.portal.call(permits.acquire)
+        taken += 1
+    try:
+        yield
+    finally:
+        for _ in range(taken):
+            client.portal.call(permits.release)
 
 
 def schema(client: TestClient, session_url: str) -> dict[str, Any]:
@@ -175,6 +203,52 @@ def test_schema_of_a_locked_sandbox_is_503_schema_busy(
     assert response.json()["code"] == "schema_busy"
     assert response.json()["message"]
     assert response.headers["retry-after"] == "1"
+
+
+def test_schema_answers_busy_at_once_when_every_permit_is_taken(
+    client: TestClient, session_url: str
+) -> None:
+    """The attack this prevents: many GET /schema on a locked sandbox, each holding an admin pool
+    connection for up to 1 s, would stall every other user's /execute, /reset and session
+    creation. With no permit free, the request is refused without touching the pool."""
+    with every_introspection_permit_taken(client):
+        started = time.monotonic()
+        response = client.get(f"{session_url}/schema")
+        elapsed = time.monotonic() - started
+
+    assert response.status_code == 503
+    assert response.json()["code"] == "schema_busy"
+    assert response.headers["retry-after"] == "1"
+    assert elapsed < 0.5
+    assert client.get(f"{session_url}/schema").status_code == 200  # permits released
+
+
+def test_refresh_after_ddl_waits_for_a_permit(client: TestClient, session_url: str) -> None:
+    """The refresh already holds the sandbox's run slot and its tree matters, so it waits instead
+    of reporting a stale tree."""
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        with every_introspection_permit_taken(client):
+            run = threads.submit(execute, client, session_url, "CREATE TABLE t (a int)")
+            time.sleep(1)
+            assert not run.done()
+        body = run.result(timeout=10)
+
+    assert (body["committed"], body["schema_stale"]) == (True, False)
+    assert [t["name"] for t in body["schema"]["tables"]] == ["t"]
+
+
+def test_reset_waits_for_a_permit(client: TestClient, session_url: str) -> None:
+    execute(client, session_url, "CREATE TABLE t (a int)")
+
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        with every_introspection_permit_taken(client):
+            reset = threads.submit(client.post, f"{session_url}/reset")
+            time.sleep(1)
+            assert not reset.done()
+        response = reset.result(timeout=10)
+
+    assert response.status_code == 200
+    assert response.json() == {"tables": []}
 
 
 # ---------------------------------------------------------------- `schema` in /execute
@@ -440,3 +514,40 @@ def test_reset_returns_the_now_empty_schema(client: TestClient, session_url: str
     assert response.status_code == 200
     assert response.json() == {"tables": []}
     assert schema(client, session_url) == {"tables": []}
+
+
+def test_reset_returns_an_empty_tree_when_the_schema_cannot_be_read(
+    client: TestClient,
+    session_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The reset already happened, and a reset sandbox is empty by definition: answering 503 would
+    make the client think it failed. Mocked: right after a reset there is nothing in the sandbox
+    that could be locked, and the reset itself waits for a permit, so no real lock can do this."""
+
+    async def busy_load_schema(*_: object, **__: object) -> NoReturn:
+        raise SchemaBusy
+
+    execute(client, session_url, "CREATE TABLE t (a int)")
+    monkeypatch.setattr("app.introspection.load_schema", busy_load_schema)
+
+    response = client.post(f"{session_url}/reset")
+
+    assert response.status_code == 200
+    assert response.json() == {"tables": []}
+    warnings = [
+        r for r in caplog.records if r.name.startswith("app") and r.levelno == logging.WARNING
+    ]
+    assert warnings, "the fallback must be logged"
+    for record in warnings:
+        assert str(session_id_of(session_url)) not in logging.Formatter().format(record)
+    monkeypatch.undo()
+    assert schema(client, session_url) == {"tables": []}  # the reset really happened
+
+
+def test_openapi_does_not_document_503_for_reset(client: TestClient) -> None:
+    """SPEC §5.1: reset answers 200 or 404, never schema_busy."""
+    route = client.get("/openapi.json").json()["paths"]["/api/sessions/{session_id}/reset"]["post"]
+
+    assert "503" not in route["responses"]
