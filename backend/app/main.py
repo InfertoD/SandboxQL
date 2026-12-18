@@ -2,6 +2,8 @@
 
 import asyncio
 import contextlib
+import logging
+import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -16,8 +18,33 @@ from app.executor import RunLimiter
 from app.ratelimit import RateLimiter, Rule
 
 
+class _StderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
+    """Writes to whatever sys.stderr is at the time, so a replaced stream is never stale."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.stream = sys.stderr
+        super().emit(record)
+
+
+def configure_logging() -> None:
+    """The app's INFO lines (one per run) reach stderr; Python's default would drop them.
+    uvicorn's access log is turned off: it writes client IPs and request paths, which hold
+    session IDs. Safe to call more than once."""
+    app_logger = logging.getLogger("app")
+    app_logger.setLevel(logging.INFO)
+    if not any(isinstance(handler, _StderrHandler) for handler in app_logger.handlers):
+        handler = _StderrHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        app_logger.addHandler(handler)
+
+    access = logging.getLogger("uvicorn.access")
+    access.setLevel(logging.WARNING)
+    access.disabled = True
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
+    configure_logging()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
