@@ -31,22 +31,34 @@ from app.sessions import Session, SessionLimitReached, SessionNotFound
 
 logger = logging.getLogger(__name__)
 
-# Route name -> rate-limit bucket (SPEC.md §7). Only these routes are limited.
-RATE_LIMITED_ROUTES = {"create_session": "create_session", "execute": "execute"}
+# Endpoint -> rate-limit bucket (SPEC.md §7), filled by @rate_limited.
+_RATE_LIMIT_BUCKETS: dict[Callable[..., Any], str] = {}
+
+
+def rate_limited[Endpoint: Callable[..., Any]](bucket: str) -> Callable[[Endpoint], Endpoint]:
+    """Marks a route's endpoint as limited by `bucket` (a rule name in main.py). The mark sits on
+    the function itself, so renaming it cannot silently drop the limit."""
+
+    def mark(endpoint: Endpoint) -> Endpoint:
+        _RATE_LIMIT_BUCKETS[endpoint] = bucket
+        return endpoint
+
+    return mark
 
 
 class RateLimitedRoute(APIRoute):
-    """Checks the rate limit before FastAPI reads the body or the route looks up the session, so
-    malformed requests and made-up session IDs cost a token too. A plain dependency would run
-    only after the JSON body is parsed."""
+    """Checks the rate limit of a @rate_limited endpoint before FastAPI reads the body or the
+    route looks up the session, so malformed requests and made-up session IDs cost a token too.
+    A plain dependency would run only after the JSON body is parsed."""
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
-        bucket = RATE_LIMITED_ROUTES.get(self.name)
-        if bucket is None:
-            return handler
 
         async def limited_handler(request: Request) -> Response:
+            # Looked up per request, so the decorators' order does not matter.
+            bucket = _RATE_LIMIT_BUCKETS.get(self.endpoint)
+            if bucket is None:
+                return await handler(request)
             limiter = cast(RateLimiter, request.app.state.rate_limiter)
             settings = cast(Settings, request.app.state.settings)
             peer = request.client.host if request.client else None
@@ -112,6 +124,7 @@ async def health(pool: Pool) -> HealthResponse:
 
 
 @router.post("/sessions", status_code=201, responses={**BUSY, **RATE_LIMITED})
+@rate_limited("create_session")
 async def create_session(pool: Pool, settings: AppSettings) -> SessionInfo:
     return session_info(await sessions.create_session(pool, settings))
 
@@ -152,6 +165,7 @@ async def get_schema(
     "/sessions/{session_id}/execute",
     responses={**NOT_FOUND, 413: {"model": ApiError}, **RATE_LIMITED},
 )
+@rate_limited("execute")
 async def execute(
     session_id: UUID,
     body: ExecuteRequest,

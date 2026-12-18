@@ -7,6 +7,7 @@ import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import TextIO
 
 from fastapi import FastAPI
 
@@ -18,7 +19,7 @@ from app.executor import RunLimiter
 from app.ratelimit import RateLimiter, Rule
 
 
-class _StderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
+class _StderrHandler(logging.StreamHandler[TextIO]):
     """Writes to whatever sys.stderr is at the time, so a replaced stream is never stale."""
 
     def emit(self, record: logging.LogRecord) -> None:
