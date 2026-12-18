@@ -86,7 +86,7 @@ async def delete_session(session_id: UUID, pool: Pool, settings: AppSettings) ->
     await sessions.drop_session(pool, session_id, settings)
 
 
-@router.post("/sessions/{session_id}/reset", responses={**NOT_FOUND, **BUSY})
+@router.post("/sessions/{session_id}/reset", responses=NOT_FOUND)
 async def reset_session(
     session_id: UUID,
     pool: Pool,

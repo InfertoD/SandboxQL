@@ -157,9 +157,14 @@ async def reset_sandbox(
         await sessions.reset_session(pool, session_id, settings)
         # Read before queued runs continue, so the tree is the one the reset left. Waits for a
         # permit: the reset holds the sandbox, and the client needs its tree.
-        return await introspection.load_schema(
-            pool, settings, session_id, introspection_permits, wait=True
-        )
+        try:
+            return await introspection.load_schema(
+                pool, settings, session_id, introspection_permits, wait=True
+            )
+        except introspection.SchemaBusy:
+            # The reset happened, and a reset sandbox is empty: do not report a failure.
+            logger.warning("could not read the schema after a reset; returning an empty tree")
+            return SchemaTree(tables=[])
 
 
 async def _load_schema(
