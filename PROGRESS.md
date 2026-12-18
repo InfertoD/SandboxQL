@@ -84,54 +84,31 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
   - **Shared types:** `Category` and `ConstraintType` are defined once in `models.py`, used by `SqlError` and imported by `diagnostics.py`. The OpenAPI schema is unchanged.
   - **New tests:** class fallback cases (`2201B`, `54000`); a session dropped mid-run is `other`/`57P01`, never a timeout; a reset during a run always gives an error and leaves no table (the old assertion could never fail). These checks were proven by temporarily breaking a copy of the code. Both timing-dependent tests passed 30 of 30 runs.
   - Tests: 390 in total, all passing; `ruff check`, `ruff format --check` and `mypy --strict` clean.
+- **Phase 4: schema introspection** (`PLAN.md` P4, branch `feature/schema-introspection`, **not merged**: awaiting the user's code review; commits `d468af1`, `3e248c7` tests, `b56a7ae` test, `a4e6333`, `16a2f01` implementation)
+  - `introspection.py`: `load_schema(pool, settings, session_id) -> SchemaTree` and `SchemaBusy`. Admin pool, read-only transaction, catalog queries only (four flat queries: relations, columns, constraints, indexes; assembled in Python by OID). Tables/constraints/indexes sorted by name in code-point order, columns by `attnum` (gaps kept). `relkind` r/p -> table, v -> view; materialized views, sequences and types are not listed. `SET LOCAL lock_timeout = '1s'`; `LockNotAvailable` -> `SchemaBusy`; XX000 "cache lookup failed" retried once; missing schema -> `SessionNotFound`.
+  - `GET /api/sessions/{id}/schema`: `get_session` first (404 `session_not_found`, no TTL touch); 503 `schema_busy` with `Retry-After: 1`. `/reset` returns the loaded tree (also documents 503).
+  - `validation.py`: public `ALLOWED_STATEMENT_TYPES` (checked first in `_allowed_label`), `DATA_ONLY_STATEMENTS`, `Statement.changes_schema` computed from the AST.
+  - `executor.run_sql`: after a committed run with a schema-changing statement it loads the tree; failure -> `schema=None`, `schema_stale=True`, still committed. `reset_sandbox` returns the tree.
+  - `models.py`: `TableKind`, `ConstraintKind` (plain Literal aliases, OpenAPI unchanged); `ExecuteResponse.schema_stale: bool = False`.
+  - SPEC §5.1/§5.2 updated (user-approved): `503 schema_busy`, `schema_stale`.
+  - Tests: 470 in total, all passing with a plain `pytest` (`test_introspection.py` 27 items, `test_api_schema.py` 53 items). `ruff check`, `ruff format --check`, `mypy --strict` clean. The 6 lock/timing tests passed 20 of 20 consecutive runs.
 
 ## 3. Current Development Status
 
-- **State:** `main` is stable (Phases 0-3, review fixes, SPEC and PLAN syncs; pushed to `origin/main`). Phase 4 is in progress on a feature branch whose tests are intentionally red (no implementation yet).
-- **Branch:** `feature/schema-introspection`, from `main` at `f88df8c`. Tests: `d468af1`, revised after review in `3e248c7`. Not pushed. `main` is unchanged.
-- **Last completed task:** Phase 4 tests revised after a code review, with the user's design decisions (still failing tests only, TDD step 2), see §4. Before that, `PLAN.md` P0-P3 synced with the code (user-approved edit), and the documenter rule aligned in `CLAUDE.md` and `.claude/agents/documenter.md`: it edits `SPEC.md` or `PLAN.md` only with the user's explicit approval. Before that, `SPEC.md` was synced with the code (user-approved edit): sandbox naming `sb_<key>`/`sandbox_<key>`, extra revokes and runner startup options (§6.2), denylist (§6.3), per-statement storage check (§4, §7, §10), error text limit (§5.2, §7), more limits in §7 (`lock_timeout`, idle-in-transaction timeout, role connection limit). The agent definitions in `.claude/agents` (`researcher`, `documenter`) are now tracked in Git.
-- **Stability:** with `pytest --continue-on-collection-errors`, the 390 existing tests pass (a plain `pytest` run stops at the collection error of `test_introspection.py`). The new Phase 4 tests fail on purpose: `test_introspection.py` at collection (`ModuleNotFoundError: app.introspection`); `test_api_schema.py` 49 of 51 fail (route 404, `schema` still null, or the missing module in the monkeypatch test). Its 2 classification guard tests pass by design (they check test-side data against `validation.py`; mutation-checked). `ruff check` and `ruff format --check` are clean; `mypy` shows only the 2 expected errors from the missing module (`import-not-found`, `no-any-return`).
+- **State:** `main` is stable (Phases 0-3, review fixes, SPEC and PLAN syncs; pushed to `origin/main`). Phase 4 is implemented and verified on a feature branch, awaiting the user's code review. Not merged, not pushed.
+- **Branch:** `feature/schema-introspection`, from `main` at `f88df8c`. Head `16a2f01` (plus the docs commit with this file and SPEC, to come). `main` is unchanged.
+- **Last completed task:** Phase 4 implementation (introspection, `GET /schema`, `/execute` and `/reset` hooks, `schema_stale`), SPEC §5 sync (user-approved).
+- **Stability:** a plain `pytest` gives 470 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
 
 ## 4. Current Task
 
-**Phase 4: schema introspection** (`PLAN.md` P4), branch `feature/schema-introspection`.
-
-Done (tests only, commits `d468af1` and `3e248c7`; the `researcher` agent was run before implementation):
-- `backend/tests/test_introspection.py` (24 tests, 27 with parameters): calls `app.introspection.load_schema(pool, settings, session_id) -> SchemaTree` and `app.introspection.SchemaBusy`. Covers:
-  - the exact tree of a "bookstore" fixture: every constraint type, composite and deferrable FK, check with no columns, exclusion, dropped column, identity ALWAYS/BY DEFAULT, serial, enum and arrays, partial expression index, view;
-  - the internal `sandbox_<key>` name never appears (`pg_get_indexdef` always qualifies the table); dotted quoted names (`"a.b"`, `"i.j"`) survive the prefix stripping;
-  - order: tables, constraints and indexes by name in code-point ("C") order (`"B"`, `"C"`, `a`); columns by position;
-  - partitioned parent and partitions as tables (`ON ONLY` parent index; the partition's own PK and index); a table with no columns is listed; sequences, types and materialized views are not listed;
-  - names returned verbatim, tables named like catalogs, dropped columns hidden with position gaps, added column, generated column default null, NOT NULL not a constraint, self-referencing FK, FK after renaming the target;
-  - violated constraint names from `SqlError` are in the tree (check, unique, FK, exclusion); a unique index without a constraint is among indexes;
-  - cross-session isolation; `SessionNotFound` for unknown and dropped sessions;
-  - locks, on a table with an index, a CHECK and a default: uncommitted CREATE INDEX/CREATE TABLE are invisible and do not delay the read; an open ALTER TABLE makes `load_schema` raise `SchemaBusy` within 3 s, and the committed tree is readable once the lock is gone.
-- `backend/tests/test_api_schema.py` (18 tests, 51 with parameters):
-  - `GET /api/sessions/{id}/schema`: empty tree, JSON shape, 404 unknown/expired, 422 malformed, no TTL extension, 503 `schema_busy` with `Retry-After: 1` while an open ALTER TABLE locks the sandbox; OpenAPI documents 200 `SchemaTree` and 404/422/503 `ApiError`;
-  - `/execute` returns the refreshed tree after 18 kinds of committed DDL (incl. `SELECT … INTO … UNION`, ADD/DROP CONSTRAINT, ALTER INDEX RENAME, DROP VIEW/TYPE, EXPLAIN ANALYZE CTAS) and `null` for 15 data-only kinds (incl. plain EXPLAIN / `EXPLAIN (ANALYZE false)` of CTAS, TRUNCATE, CREATE/ALTER SEQUENCE, COMMENT, CREATE MATERIALIZED VIEW), with `GET /schema` unchanged;
-  - guard tests: every statement type on the allowlist (`SIMPLE_STATEMENTS` plus the `case ast.X()` types in `_allowed_label`) must be in the test-side `SCHEMA_EFFECT` map, with examples on the matching side;
-  - mixed DDL+DML returns the tree; create+drop in one run gives an empty tree; rolled-back runs return `null`; reset returns and leaves an empty tree;
-  - a failure loading the tree after COMMIT (one `monkeypatch` of `app.introspection.load_schema`) still gives 200, `committed: true`, `error: null`, `schema: null`, the data is committed, and the logged error has no session ID.
-
-User decisions (2026-12-18), encoded in the tests:
-- **Lock held by another transaction:** introspection waits at most 1 s (`lock_timeout`), then raises `SchemaBusy`; never a partial tree. `GET /schema` -> 503 `schema_busy`, `Retry-After: 1`; `/execute` -> `schema: null`. Full definitions without waiting were rejected: CHECK and index expressions can only be deparsed with the relation (`pg_get_expr(conbin, 0)` fails with "expression contains variables"), so it would need our own deparser.
-- **Tree fails to load after a successful COMMIT:** `/execute` returns 200 with `committed: true`, `schema: null`, and logs with `logger.exception` (no session ID). A 500 would make the client re-run committed SQL.
-- **Classification:** `schema` only when a committed statement can change the tree. CREATE/ALTER SEQUENCE, COMMENT, CREATE MATERIALIZED VIEW and TRUNCATE are data-only; CREATE TYPE and every DROP count as changes (DROP SEQUENCE … CASCADE can remove column defaults).
-- Kept as proposed: materialized views not listed; generated columns `default: null`; `position` = `attnum` (gaps kept).
-
-Implementation notes (researcher):
-- `pg_get_indexdef`, `pg_get_expr(adbin, adrelid)` and `pg_get_constraintdef` of CHECK/EXCLUDE wait for an ACCESS EXCLUSIVE lock; `format_type`, catalog scans and `pg_get_expr(adbin, 0)` do not. The run's own storage check (`pg_total_relation_size`) waits too, which is why the post-commit test uses a monkeypatch and not a lock.
-- A table dropped and committed during the scan can raise `cache lookup failed` (XX000): compute the deparse functions inline in the same scan and retry once; no REPEATABLE READ.
-- Strip `<schema>.` in Python (`SET LOCAL search_path` is not enough); join `conindid` only with `contype IN ('p','u','x')`; pass `schema=` to `ExecuteResponse` (alias); add `Statement.changes_schema` from the AST (SELECT INTO on the leftmost leaf; EXPLAIN only with ANALYZE on).
-- Call `introspection.load_schema` through the module in the API/executor, or the monkeypatch test cannot apply.
-- Once `app/introspection.py` exists, ruff may report I001 on its import in `test_introspection.py` (currently sorted as third-party): run `ruff check --fix`.
+**Phase 4: schema introspection** (`PLAN.md` P4), branch `feature/schema-introspection`: implemented and verified, see §2.
 
 Remaining:
-1. Implement (TDD step 5, do not weaken tests): `backend/app/introspection.py` (`load_schema`, `SchemaBusy`, admin pool, read-only, no user SQL); `GET /api/sessions/{id}/schema` (get_session first, no TTL touch, 503 handler); hook into `/execute` (only committed schema-changing runs, failure -> `null` + log) and `/reset`.
-2. Run all tests, `ruff check`, `ruff format --check`, `mypy --strict`.
-3. Run the `documenter`, update this file, merge `--no-ff` into `main`. Do not push without permission.
+1. The user reviews the implementation.
+2. Merge `--no-ff` into `main`, rerun the tests on `main`, update this file. Do not push without permission.
 
-Files involved: `backend/app/models.py` (`SchemaTree` family, already present), `backend/app/api.py`, `backend/app/executor.py`, `backend/tests/test_introspection.py`, `backend/tests/test_api_schema.py`.
+Files involved: `backend/app/introspection.py`, `backend/app/api.py`, `backend/app/executor.py`, `backend/app/validation.py`, `backend/app/models.py`, `backend/tests/test_introspection.py`, `backend/tests/test_api_schema.py`.
 
 ## 5. Known Issues & Limitations
 
@@ -149,7 +126,8 @@ Files involved: `backend/app/models.py` (`SchemaTree` family, already present), 
 - **Disk used by tables dropped within the same run is invisible to the quota until the run ends:** repeated CREATE/INSERT/DROP TABLE in one run can use more disk for a moment than the quota allows (measured: three 8 MB rounds took the database from 7 to 34 MB). A single statement can also write for up to its 2 s timeout. Phase 5.
 - **A session role can still change its own password** (`ALTER ROLE CURRENT_USER PASSWORD 'x'`), which would lock that session out of its own role. PostgreSQL gives a non-superuser setup no way to forbid it. The Phase 2 validator covers it: `AlterRoleStmt` is not on the allowlist. Other self-set role settings (e.g. `work_mem`) also persist until the next reset; runner startup options pin only the four limits.
 - **Concurrent drops of the same sandbox can race.** This happens if the reaper and `DELETE /api/sessions/{id}` hit the same sandbox at the same moment. The loser can fail on `DROP OWNED BY` for a role that no longer exists: the reaper logs it, while the API would return a 500. It's rare and nothing leaks, since the next reaper tick cleans up. Fix it in Phase 5 hardening, for example by locking the session row (`SELECT … FOR UPDATE`) in `_drop_sandbox`. Not with an advisory lock: the advisory lock functions are revoked from `PUBLIC`, including `sandbox_admin`.
-- **`ExecuteResponse.schema` is always null** until Phase 4.
+- **`/reset` can return 503 `schema_busy` after the reset already happened,** if an outside transaction locks the new empty schema. Practically impossible, since the reset ends the sandbox's connections.
+- **Prefix stripping is a plain text replace of `sandbox_<key>.`** in deparsed definitions, so a user literal containing that exact text is shortened too. Harmless: names are public.
 - **Memory and response size.** A single huge cell (e.g. `repeat('x', 500000000)`) is loaded into backend memory before being cut to 1000 characters, and there is no cap on total response size (wide rows x 500 rows x 50 statements). Database error text is now cut in the response (1000 characters per field, measured and fixed), but the full text is still received into backend memory before the cut. Validator messages (`validation.py`: pglast syntax errors, and the `forbidden` message, which quotes words or a function name) are not cut to 1000; they are bounded only by the 20,000-character SQL limit. Phase 5.
 - **PostgreSQL log growth (MUST be solved before the public demo).** PostgreSQL writes full error messages to its own log (about 6 MB of log for 6 MB of error text, measured in the review), so repeated requests can fill the disk. Phase 5.
 - **No whole-run time limit**, only per statement: 50 statements can hold one of the 8 run slots for about 100 s. Phase 5.
@@ -160,7 +138,7 @@ Files involved: `backend/app/models.py` (`SchemaTree` family, already present), 
 
 ## 6. Next Steps
 
-1. **Phase 4: schema introspection** (`PLAN.md` P4), on `feature/schema-introspection`. Tests (revised after review), researcher and the user's design decisions are done (§4); next: implement `app/introspection.py`, the `GET /schema` route and the `/execute` and `/reset` hooks until the tests pass. Then run the `documenter` and merge `--no-ff`.
+1. User code review of Phase 4, then merge `feature/schema-introspection` into `main` (`--no-ff`, no push without permission).
 2. Phase 5 (hardening), then 6 -> 9 (frontend, CI, deployment). Phase 5 must include limiting PostgreSQL log growth from large error messages (see §5); this blocks the public demo.
 
 ## 7. Important Technical Decisions
@@ -200,7 +178,16 @@ Files involved: `backend/app/models.py` (`SchemaTree` family, already present), 
   - A violated unique index without a constraint reports the index name as `constraint_name`.
   - A deferred constraint failing at COMMIT has no statement and no position.
   - `diag.statement_position` is a 1-based character index within the statement.
-- **Introspection** reads `pg_catalog` directly, not `information_schema`.
+- **Introspection** (`introspection.py`) reads `pg_catalog` directly, not `information_schema`. User decisions (2026-12-18) and facts future agents must respect:
+  - **Lock policy:** wait at most 1 s (`lock_timeout`), then `SchemaBusy` -> 503 `schema_busy` with `Retry-After: 1`; never a partial tree. Full definitions without waiting were rejected: CHECK and index expressions can only be deparsed together with the relation (`pg_get_expr(conbin, 0)` fails with "expression contains variables").
+  - **Lock-sensitive functions:** `pg_get_indexdef`, `pg_get_expr(adbin, adrelid)` and `pg_get_constraintdef` of CHECK/EXCLUDE wait for ACCESS EXCLUSIVE locks; `format_type`, catalog scans and `pg_get_expr(adbin, 0)` do not. The run's own storage check (`pg_total_relation_size`) also waits, so tests for a failing post-commit load use a monkeypatch, not a lock.
+  - **Failed load after COMMIT:** `/execute` still returns 200, `committed: true`, `schema: null`, `schema_stale: true` (logged with `logger.exception`, no session ID). A 500 would make the client re-run committed SQL.
+  - **Classification:** `schema` only when a committed statement can change the tree (`Statement.changes_schema`). Sequences, COMMENT, CREATE MATERIALIZED VIEW and TRUNCATE are data-only; CREATE TYPE and every DROP count as changes. EXPLAIN counts only with ANALYZE on (last option wins) and an inner schema change; SELECT INTO is read on the leftmost SELECT; CREATE TABLE AS counts. `ALLOWED_STATEMENT_TYPES` is the gate checked first in `_allowed_label`; the `SCHEMA_EFFECT` guard test in `test_api_schema.py` fails when a statement type is allowed but not classified.
+  - **Tree is loaded while the run still holds the sandbox's `in_use` slot** (runner connection already closed), so no other run or reset interleaves.
+  - **Output conventions:** matviews not listed; generated column `default` is null; `position` = `attnum` (gaps kept); code-point ordering.
+  - **Prefix stripping:** `<schema>.` is removed in Python (`pg_get_indexdef` always qualifies; `SET LOCAL search_path` is not enough).
+  - **Constraints and indexes:** index `constraint_name` only from contype p/u/x (an FK's `conindid` is the referenced key's index). FK copies created per partition of a referenced partitioned table are hidden (constraint whose parent is on the same table).
+  - **Monkeypatching:** the API and executor call `introspection.load_schema` through the module attribute; a `from … import` would break the tests' monkeypatch.
 - **Type safety:** TypeScript types are generated from FastAPI's OpenAPI schema with `openapi-typescript` and never written by hand.
 - **Sessions in code:**
   - the `Session` dataclass is loaded with psycopg's `class_row`;
