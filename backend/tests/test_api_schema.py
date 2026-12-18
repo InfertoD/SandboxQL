@@ -9,6 +9,9 @@ User decisions (2026-12-18):
 - If the tree cannot be loaded after a successful COMMIT, /execute still reports success
   (`committed: true`, `schema: null`) and logs the failure. A 500 would make the client re-run SQL
   that was already committed.
+- `schema_stale` tells the two meanings of `schema: null` apart: it is true only when committed
+  statements changed the structure but the tree could not be loaded, so the client must call
+  GET /schema. In every other case it is false.
 """
 
 import inspect
@@ -245,6 +248,7 @@ def test_committed_ddl_returns_the_refreshed_schema(
 
     assert body["committed"] is True
     assert body["schema"] is not None
+    assert body["schema_stale"] is False
     assert body["schema"] == schema(client, session_url)
 
 
@@ -259,6 +263,7 @@ def test_data_only_runs_return_no_schema(client: TestClient, session_url: str, d
 
     assert body["committed"] is True
     assert body["schema"] is None
+    assert body["schema_stale"] is False
     assert schema(client, session_url) == before
 
 
@@ -353,6 +358,7 @@ def test_rolled_back_ddl_returns_no_schema(client: TestClient, session_url: str,
 
     assert body["committed"] is False
     assert body["schema"] is None
+    assert body["schema_stale"] is False
     assert schema(client, session_url) == {"tables": []}
 
 
@@ -367,6 +373,7 @@ def test_ddl_refused_by_the_table_limit_at_commit_returns_no_schema(
 
     assert (body["committed"], body["error"]["category"]) == (False, "limit")
     assert body["schema"] is None
+    assert body["schema_stale"] is False
     assert schema(client, session_url) == {"tables": []}
 
 
@@ -391,6 +398,7 @@ def test_committed_run_whose_tree_cannot_be_loaded_still_reports_success(
     body = execute(client, session_url, "CREATE TABLE t (a int); INSERT INTO t VALUES (1)")
 
     assert (body["committed"], body["error"], body["schema"]) == (True, None, None)
+    assert body["schema_stale"] is True  # the client must fetch GET /schema itself
     assert execute(client, session_url, "SELECT count(*) FROM t")["results"][0]["rows"] == [[1]]
     errors = [r for r in caplog.records if r.name.startswith("app") and r.levelno >= logging.ERROR]
     assert errors, "the failure must be logged"
@@ -398,6 +406,33 @@ def test_committed_run_whose_tree_cannot_be_loaded_still_reports_success(
         logged = logging.Formatter().format(record)  # message plus traceback
         assert "catalog read failed" in logged
         assert str(session_id_of(session_url)) not in logged
+
+
+def test_data_only_run_never_loads_the_tree(
+    client: TestClient, session_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A data-only run has no tree to refresh: it must not read the catalogs at all, so a failing
+    load can never mark its (unchanged) tree as stale. Same mock as above, counting its calls."""
+    execute(client, session_url, "CREATE TABLE t (a int)")  # before the patch, on purpose
+    calls: list[object] = []
+
+    async def failing_load_schema(*args: object, **__: object) -> NoReturn:
+        calls.append(args)
+        raise RuntimeError("catalog read failed")
+
+    monkeypatch.setattr("app.introspection.load_schema", failing_load_schema)
+
+    body = execute(client, session_url, "INSERT INTO t VALUES (1)")
+
+    assert (body["committed"], body["schema"], body["schema_stale"]) == (True, None, False)
+    assert calls == []
+
+
+def test_openapi_documents_schema_stale(client: TestClient) -> None:
+    """The generated TypeScript type must carry the flag, or the client cannot react to it."""
+    components = client.get("/openapi.json").json()["components"]["schemas"]
+
+    assert components["ExecuteResponse"]["properties"]["schema_stale"]["type"] == "boolean"
 
 
 # ---------------------------------------------------------------- /reset
