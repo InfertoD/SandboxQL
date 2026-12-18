@@ -88,40 +88,46 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 ## 3. Current Development Status
 
 - **State:** `main` is stable (Phases 0-3, review fixes, SPEC and PLAN syncs; pushed to `origin/main`). Phase 4 is in progress on a feature branch whose tests are intentionally red (no implementation yet).
-- **Branch:** `feature/schema-introspection`, from `main` at `f88df8c`. Head `d468af1` `test(back): specify schema introspection and the schema endpoint`. Not pushed. `main` is unchanged.
-- **Last completed task:** Phase 4 tests written (failing tests only, TDD step 2), see §4. Before that, `PLAN.md` P0-P3 synced with the code (user-approved edit), and the documenter rule aligned in `CLAUDE.md` and `.claude/agents/documenter.md`: it edits `SPEC.md` or `PLAN.md` only with the user's explicit approval. Before that, `SPEC.md` was synced with the code (user-approved edit): sandbox naming `sb_<key>`/`sandbox_<key>`, extra revokes and runner startup options (§6.2), denylist (§6.3), per-statement storage check (§4, §7, §10), error text limit (§5.2, §7), more limits in §7 (`lock_timeout`, idle-in-transaction timeout, role connection limit). The agent definitions in `.claude/agents` (`researcher`, `documenter`) are now tracked in Git.
-- **Stability:** the 390 existing tests still pass. The new Phase 4 tests fail on purpose: `test_introspection.py` at collection (`ModuleNotFoundError: app.introspection`), `test_api_schema.py` with 35 failures (route 404, or `schema` still null). `ruff check` and `ruff format` are clean on the tests.
+- **Branch:** `feature/schema-introspection`, from `main` at `f88df8c`. Tests: `d468af1`, revised after review in `3e248c7`. Not pushed. `main` is unchanged.
+- **Last completed task:** Phase 4 tests revised after a code review, with the user's design decisions (still failing tests only, TDD step 2), see §4. Before that, `PLAN.md` P0-P3 synced with the code (user-approved edit), and the documenter rule aligned in `CLAUDE.md` and `.claude/agents/documenter.md`: it edits `SPEC.md` or `PLAN.md` only with the user's explicit approval. Before that, `SPEC.md` was synced with the code (user-approved edit): sandbox naming `sb_<key>`/`sandbox_<key>`, extra revokes and runner startup options (§6.2), denylist (§6.3), per-statement storage check (§4, §7, §10), error text limit (§5.2, §7), more limits in §7 (`lock_timeout`, idle-in-transaction timeout, role connection limit). The agent definitions in `.claude/agents` (`researcher`, `documenter`) are now tracked in Git.
+- **Stability:** with `pytest --continue-on-collection-errors`, the 390 existing tests pass (a plain `pytest` run stops at the collection error of `test_introspection.py`). The new Phase 4 tests fail on purpose: `test_introspection.py` at collection (`ModuleNotFoundError: app.introspection`); `test_api_schema.py` 49 of 51 fail (route 404, `schema` still null, or the missing module in the monkeypatch test). Its 2 classification guard tests pass by design (they check test-side data against `validation.py`; mutation-checked). `ruff check` and `ruff format --check` are clean; `mypy` shows only the 2 expected errors from the missing module (`import-not-found`, `no-any-return`).
 
 ## 4. Current Task
 
 **Phase 4: schema introspection** (`PLAN.md` P4), branch `feature/schema-introspection`.
 
-Done (commit `d468af1`, tests only; the `researcher` agent was run before implementation):
-- `backend/tests/test_introspection.py`: calls `app.introspection.load_schema(pool, settings, session_id) -> SchemaTree`. Covers:
+Done (tests only, commits `d468af1` and `3e248c7`; the `researcher` agent was run before implementation):
+- `backend/tests/test_introspection.py` (24 tests, 27 with parameters): calls `app.introspection.load_schema(pool, settings, session_id) -> SchemaTree` and `app.introspection.SchemaBusy`. Covers:
   - the exact tree of a "bookstore" fixture: every constraint type, composite and deferrable FK, check with no columns, exclusion, dropped column, identity ALWAYS/BY DEFAULT, serial, enum and arrays, partial expression index, view;
-  - the internal `sandbox_<key>` name never appears (`pg_get_indexdef` always qualifies the table); sort order (tables, constraints, indexes by name; columns by position);
-  - partitioned parent and partitions listed as tables (`ON ONLY` index def); sequences, types and materialized views not listed;
-  - names returned verbatim (quoted, Cyrillic), tables named like catalogs, dropped columns hidden with position gaps, added column, generated column default null, NOT NULL not a constraint, self-referencing FK, FK after renaming the target;
-  - violated constraint names from `SqlError` are found in the tree (check, unique, FK, exclusion), and a unique index without a constraint is found among indexes;
-  - cross-session isolation, `SessionNotFound` for unknown and dropped sessions, uncommitted changes invisible and non-blocking under an `ACCESS EXCLUSIVE` lock.
-- `backend/tests/test_api_schema.py` (35 tests):
-  - `GET /api/sessions/{id}/schema`: empty tree, JSON shape, 404 unknown/expired, 422 malformed, does not extend the TTL, OpenAPI documents 200 `SchemaTree` / 404 / 422 `ApiError`;
-  - `/execute` returns the refreshed schema after committed DDL (CREATE TABLE, CTAS, SELECT INTO, ALTER, RENAME, DROP TABLE/INDEX, CREATE INDEX/VIEW/TYPE, EXPLAIN ANALYZE CTAS) and `null` for data-only runs (INSERT, RETURNING, UPDATE, DELETE, SELECT, data-modifying CTE, EXPLAIN, EXPLAIN ANALYZE INSERT, TRUNCATE), while `GET /schema` stays unchanged;
-  - mixed DDL+DML returns the schema; create+drop in one run returns an empty tree (not `null`); rolled-back runs (DB error, forbidden, syntax, table limit at commit) return `null`; reset returns and leaves an empty tree.
+  - the internal `sandbox_<key>` name never appears (`pg_get_indexdef` always qualifies the table); dotted quoted names (`"a.b"`, `"i.j"`) survive the prefix stripping;
+  - order: tables, constraints and indexes by name in code-point ("C") order (`"B"`, `"C"`, `a`); columns by position;
+  - partitioned parent and partitions as tables (`ON ONLY` parent index; the partition's own PK and index); a table with no columns is listed; sequences, types and materialized views are not listed;
+  - names returned verbatim, tables named like catalogs, dropped columns hidden with position gaps, added column, generated column default null, NOT NULL not a constraint, self-referencing FK, FK after renaming the target;
+  - violated constraint names from `SqlError` are in the tree (check, unique, FK, exclusion); a unique index without a constraint is among indexes;
+  - cross-session isolation; `SessionNotFound` for unknown and dropped sessions;
+  - locks, on a table with an index, a CHECK and a default: uncommitted CREATE INDEX/CREATE TABLE are invisible and do not delay the read; an open ALTER TABLE makes `load_schema` raise `SchemaBusy` within 3 s, and the committed tree is readable once the lock is gone.
+- `backend/tests/test_api_schema.py` (18 tests, 51 with parameters):
+  - `GET /api/sessions/{id}/schema`: empty tree, JSON shape, 404 unknown/expired, 422 malformed, no TTL extension, 503 `schema_busy` with `Retry-After: 1` while an open ALTER TABLE locks the sandbox; OpenAPI documents 200 `SchemaTree` and 404/422/503 `ApiError`;
+  - `/execute` returns the refreshed tree after 18 kinds of committed DDL (incl. `SELECT … INTO … UNION`, ADD/DROP CONSTRAINT, ALTER INDEX RENAME, DROP VIEW/TYPE, EXPLAIN ANALYZE CTAS) and `null` for 15 data-only kinds (incl. plain EXPLAIN / `EXPLAIN (ANALYZE false)` of CTAS, TRUNCATE, CREATE/ALTER SEQUENCE, COMMENT, CREATE MATERIALIZED VIEW), with `GET /schema` unchanged;
+  - guard tests: every statement type on the allowlist (`SIMPLE_STATEMENTS` plus the `case ast.X()` types in `_allowed_label`) must be in the test-side `SCHEMA_EFFECT` map, with examples on the matching side;
+  - mixed DDL+DML returns the tree; create+drop in one run gives an empty tree; rolled-back runs return `null`; reset returns and leaves an empty tree;
+  - a failure loading the tree after COMMIT (one `monkeypatch` of `app.introspection.load_schema`) still gives 200, `committed: true`, `error: null`, `schema: null`, the data is committed, and the logged error has no session ID.
 
-Design decisions taken in the tests, **pending user confirmation before implementation**: materialized views excluded (PLAN P4 uses relkind r/p/v; SPEC `kind` has no matview); generated columns report `default: null`; `position` = `attnum` (gaps kept); TRUNCATE counts as data-only; CREATE TYPE counts as DDL.
+User decisions (2026-12-18), encoded in the tests:
+- **Lock held by another transaction:** introspection waits at most 1 s (`lock_timeout`), then raises `SchemaBusy`; never a partial tree. `GET /schema` -> 503 `schema_busy`, `Retry-After: 1`; `/execute` -> `schema: null`. Full definitions without waiting were rejected: CHECK and index expressions can only be deparsed with the relation (`pg_get_expr(conbin, 0)` fails with "expression contains variables"), so it would need our own deparser.
+- **Tree fails to load after a successful COMMIT:** `/execute` returns 200 with `committed: true`, `schema: null`, and logs with `logger.exception` (no session ID). A 500 would make the client re-run committed SQL.
+- **Classification:** `schema` only when a committed statement can change the tree. CREATE/ALTER SEQUENCE, COMMENT, CREATE MATERIALIZED VIEW and TRUNCATE are data-only; CREATE TYPE and every DROP count as changes (DROP SEQUENCE … CASCADE can remove column defaults).
+- Kept as proposed: materialized views not listed; generated columns `default: null`; `position` = `attnum` (gaps kept).
 
-Researcher findings that need a decision before implementation:
-- `pg_get_indexdef`, `pg_get_expr(adbin, adrelid)` and `pg_get_constraintdef` of CHECK/EXCLUDE **wait for** another transaction's ACCESS EXCLUSIVE lock (an open DDL run). `format_type`, catalog scans and `pg_get_expr(adbin, 0)` do not. The non-blocking test passes only because its table has no index or CHECK, so it does not yet prove the claim in its docstring. Options: a short lock timeout plus a defined fallback, or building index definitions in Python.
-- If a table is dropped and committed during the scan, the deparse functions can raise `cache lookup failed` (XX000). Do not use REPEATABLE READ; compute them inline in the same scan and retry once.
-- Still to decide: what `/execute` returns if loading the tree fails after a successful COMMIT (500, or `schema: null` plus a log entry).
-- Implementation notes: strip `<schema>.` in Python (`SET LOCAL search_path` is not enough); join `conindid` only with `contype IN ('p','u','x')` (an FK's `conindid` is the referenced PK index); pass `schema=` to `ExecuteResponse` (alias, no `populate_by_name`); add `Statement.changes_schema` from the AST (SELECT INTO on the leftmost leaf; EXPLAIN only with ANALYZE on).
+Implementation notes (researcher):
+- `pg_get_indexdef`, `pg_get_expr(adbin, adrelid)` and `pg_get_constraintdef` of CHECK/EXCLUDE wait for an ACCESS EXCLUSIVE lock; `format_type`, catalog scans and `pg_get_expr(adbin, 0)` do not. The run's own storage check (`pg_total_relation_size`) waits too, which is why the post-commit test uses a monkeypatch and not a lock.
+- A table dropped and committed during the scan can raise `cache lookup failed` (XX000): compute the deparse functions inline in the same scan and retry once; no REPEATABLE READ.
+- Strip `<schema>.` in Python (`SET LOCAL search_path` is not enough); join `conindid` only with `contype IN ('p','u','x')`; pass `schema=` to `ExecuteResponse` (alias); add `Statement.changes_schema` from the AST (SELECT INTO on the leftmost leaf; EXPLAIN only with ANALYZE on).
+- Call `introspection.load_schema` through the module in the API/executor, or the monkeypatch test cannot apply.
+- Once `app/introspection.py` exists, ruff may report I001 on its import in `test_introspection.py` (currently sorted as third-party): run `ruff check --fix`.
 
 Remaining:
-1. Get the user's approval of the decisions above, then implement (TDD step 5, do not weaken tests):
-   - `backend/app/introspection.py`: `load_schema`, reading `pg_catalog` through an admin-pool connection, no user SQL on it;
-   - `GET /api/sessions/{id}/schema` route (404 unknown/expired, no TTL touch);
-   - hook into `/execute` (fill `ExecuteResponse.schema` only when the run committed DDL) and `/reset`.
+1. Implement (TDD step 5, do not weaken tests): `backend/app/introspection.py` (`load_schema`, `SchemaBusy`, admin pool, read-only, no user SQL); `GET /api/sessions/{id}/schema` (get_session first, no TTL touch, 503 handler); hook into `/execute` (only committed schema-changing runs, failure -> `null` + log) and `/reset`.
 2. Run all tests, `ruff check`, `ruff format --check`, `mypy --strict`.
 3. Run the `documenter`, update this file, merge `--no-ff` into `main`. Do not push without permission.
 
@@ -154,7 +160,7 @@ Files involved: `backend/app/models.py` (`SchemaTree` family, already present), 
 
 ## 6. Next Steps
 
-1. **Phase 4: schema introspection** (`PLAN.md` P4), on `feature/schema-introspection`. Tests and researcher are done; next: user approval of the design decisions (§4), then implement `app/introspection.py`, the `GET /schema` route and the `/execute` and `/reset` hooks until the tests pass. Then run the `documenter` and merge `--no-ff`.
+1. **Phase 4: schema introspection** (`PLAN.md` P4), on `feature/schema-introspection`. Tests (revised after review), researcher and the user's design decisions are done (§4); next: implement `app/introspection.py`, the `GET /schema` route and the `/execute` and `/reset` hooks until the tests pass. Then run the `documenter` and merge `--no-ff`.
 2. Phase 5 (hardening), then 6 -> 9 (frontend, CI, deployment). Phase 5 must include limiting PostgreSQL log growth from large error messages (see §5); this blocks the public demo.
 
 ## 7. Important Technical Decisions
