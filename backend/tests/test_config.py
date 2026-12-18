@@ -113,3 +113,15 @@ def test_execution_limit_defaults_match_the_spec() -> None:
 def test_execution_limits_must_be_positive(name: str) -> None:
     with pytest.raises(ValueError):
         Settings.from_env({**VALID_ENV, name: "0"})
+
+
+def test_max_concurrent_introspections_defaults_to_three_and_is_read_from_env() -> None:
+    assert Settings.from_env(VALID_ENV).max_concurrent_introspections == 3
+    settings = Settings.from_env({**VALID_ENV, "MAX_CONCURRENT_INTROSPECTIONS": "5"})
+    assert settings.max_concurrent_introspections == 5
+
+
+def test_max_concurrent_introspections_must_be_at_least_one() -> None:
+    """With 0, GET /schema could never succeed and every refresh after DDL would hang."""
+    with pytest.raises(ValueError):
+        Settings.from_env({**VALID_ENV, "MAX_CONCURRENT_INTROSPECTIONS": "0"})

@@ -27,6 +27,10 @@ class SessionInfo(BaseModel):
 
 # ---------------------------------------------------------------- schema tree
 
+# Plain assignments, like Category below: a `type` alias would become an OpenAPI schema of its own.
+TableKind = Literal["table", "view"]
+ConstraintKind = Literal["primary_key", "unique", "foreign_key", "check", "exclusion"]
+
 
 class ColumnInfo(BaseModel):
     name: str
@@ -44,7 +48,7 @@ class ForeignKeyTarget(BaseModel):
 
 class ConstraintInfo(BaseModel):
     name: str
-    type: Literal["primary_key", "unique", "foreign_key", "check", "exclusion"]
+    type: ConstraintKind
     columns: list[str]
     definition: str
     references: ForeignKeyTarget | None
@@ -60,7 +64,7 @@ class IndexInfo(BaseModel):
 
 class TableInfo(BaseModel):
     name: str
-    kind: Literal["table", "view"]
+    kind: TableKind
     columns: list[ColumnInfo]
     constraints: list[ConstraintInfo]
     indexes: list[IndexInfo]
@@ -144,4 +148,7 @@ class ExecuteResponse(BaseModel):
     committed: bool
     # Named `schema` in JSON; that name is taken by a BaseModel method in Python.
     schema_tree: SchemaTree | None = Field(default=None, alias="schema")
+    # True when committed statements changed the structure but the tree could not be loaded:
+    # `schema` is then null and the client must call GET /schema.
+    schema_stale: bool = False
     duration_ms: float

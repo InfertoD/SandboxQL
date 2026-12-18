@@ -1,7 +1,8 @@
 """Shared fixtures. Tests run against a real PostgreSQL 16 (the `db-test` compose service)."""
 
+import asyncio
 from collections.abc import AsyncIterator, Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
@@ -82,10 +83,14 @@ class Sandbox:
     pool: AdminPool
     settings: Settings
     limiter: RunLimiter
+    # The app's limit on concurrent schema reads (one per app, like the limiter).
+    introspection_permits: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(3))
 
     async def run(self, sql: str, **overrides: Any) -> ExecuteResponse:
         settings = self.settings.model_copy(update=overrides)
-        return await executor.run_sql(self.pool, settings, self.limiter, self.id, sql)
+        return await executor.run_sql(
+            self.pool, settings, self.limiter, self.id, sql, self.introspection_permits
+        )
 
     async def ok(self, sql: str, **overrides: Any) -> list[StatementResult]:
         """Run SQL that must succeed and return its statement results."""

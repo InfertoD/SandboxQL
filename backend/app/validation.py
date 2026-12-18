@@ -41,6 +41,29 @@ SIMPLE_STATEMENTS: dict[type[ast.Node], str] = {
     ast.SelectStmt: "SELECT",
 }
 
+# Every statement type that may run (SPEC §6.3). The ones not in SIMPLE_STATEMENTS are checked
+# further in _allowed_label. A new type must be added here, and classified in SCHEMA_EFFECT in
+# tests/test_api_schema.py.
+ALLOWED_STATEMENT_TYPES: frozenset[type[ast.Node]] = frozenset(SIMPLE_STATEMENTS) | {
+    ast.ExplainStmt,
+    ast.CreateTableAsStmt,
+    ast.AlterTableStmt,
+    ast.DropStmt,
+    ast.RenameStmt,
+}
+
+# Statements that never change the schema tree. Sequences and comments are DDL, but the tree
+# shows neither, so a refresh would return the same tree.
+DATA_ONLY_STATEMENTS = (
+    ast.InsertStmt,
+    ast.UpdateStmt,
+    ast.DeleteStmt,
+    ast.TruncateStmt,
+    ast.CreateSeqStmt,
+    ast.AlterSeqStmt,
+    ast.CommentStmt,
+)
+
 DENIED_FUNCTION = re.compile(
     r"""
     set_config | current_setting          # would loosen or reveal limits
@@ -75,6 +98,7 @@ class Statement:
     range: TextRange
     statement_type: str
     returns_rows: bool
+    changes_schema: bool  # whether committing it can change the schema tree
 
 
 def prepare(sql: str, settings: Settings) -> list[Statement]:
@@ -123,7 +147,16 @@ def prepare(sql: str, settings: Settings) -> list[Statement]:
                     statement_range=text_range,
                 )
             )
-        statements.append(Statement(index, text, text_range, label, _returns_rows(raw.stmt)))
+        statements.append(
+            Statement(
+                index,
+                text,
+                text_range,
+                label,
+                _returns_rows(raw.stmt),
+                _changes_schema(raw.stmt),
+            )
+        )
     return statements
 
 
@@ -144,6 +177,8 @@ def _syntax_error(sql: str, exc: ParseError) -> SqlError:
 
 def _allowed_label(node: ast.Node) -> str | None:
     """The statement's display name if it is on the allowlist, else None."""
+    if type(node) not in ALLOWED_STATEMENT_TYPES:
+        return None
     if label := SIMPLE_STATEMENTS.get(type(node)):
         return label
     match node:
@@ -202,8 +237,42 @@ def _returns_rows(node: ast.Node) -> bool:
     if isinstance(node, ast.ExplainStmt):
         return True
     if isinstance(node, ast.SelectStmt):
-        # In `SELECT … INTO t UNION …` the INTO sits on the leftmost SELECT.
-        while node.larg:
-            node = node.larg
-        return node.intoClause is None
+        return not _select_into(node)
     return bool(getattr(node, "returningList", None))
+
+
+def _changes_schema(node: ast.Node) -> bool:
+    match node:
+        case ast.ExplainStmt():
+            # Without ANALYZE the statement is only planned, never run.
+            return _analyzes(node) and _changes_schema(node.query)
+        case ast.SelectStmt():
+            return _select_into(node)
+        case ast.CreateTableAsStmt():
+            # Not a materialized view. bool() only for mypy: pglast attributes are untyped (Any).
+            return bool(node.objtype == ObjectType.OBJECT_TABLE)
+    return not isinstance(node, DATA_ONLY_STATEMENTS)
+
+
+def _analyzes(node: ast.ExplainStmt) -> bool:
+    """Whether EXPLAIN runs the statement. The last ANALYZE option wins, as in PostgreSQL."""
+    analyze = False
+    for option in node.options or ():
+        if option.defname == "analyze":
+            match option.arg:
+                case None:  # EXPLAIN ANALYZE, or (ANALYZE)
+                    analyze = True
+                case ast.Integer():
+                    analyze = option.arg.ival != 0
+                case ast.String():
+                    analyze = option.arg.sval.lower() in {"true", "on"}
+                case ast.Boolean():
+                    analyze = bool(option.arg.boolval)
+    return analyze
+
+
+def _select_into(node: ast.SelectStmt) -> bool:
+    # In `SELECT … INTO t UNION …` the INTO sits on the leftmost SELECT.
+    while node.larg:
+        node = node.larg
+    return node.intoClause is not None
