@@ -82,9 +82,9 @@ Base path: `/api`. All bodies are JSON. The TypeScript types are **generated** f
 | `DELETE` | `/api/sessions/{id}` | – | 204 | Drops everything immediately |
 | `POST` | `/api/sessions/{id}/reset` | – | `SchemaTree` | Empties the schema and keeps the session |
 | `POST` | `/api/sessions/{id}/execute` | `ExecuteRequest` | `ExecuteResponse` | Rate-limited. Extends the TTL. |
-| `GET` | `/api/sessions/{id}/schema` | – | `SchemaTree` | Read-only introspection |
+| `GET` | `/api/sessions/{id}/schema` | – | `SchemaTree` | Read-only introspection. 503 `schema_busy` (with `Retry-After`) if an open run holds a lock on the definitions |
 
-Error responses for the HTTP layer itself (not SQL errors) use one shape: `ApiError { code: string; message: string }`. Status codes: `404` (session not found), `413` (SQL too large), `422` (invalid body), `429` (rate limited, with a `Retry-After` header), `503` (sandbox capacity reached).
+Error responses for the HTTP layer itself (not SQL errors) use one shape: `ApiError { code: string; message: string }`. Status codes: `404` (session not found), `413` (SQL too large), `422` (invalid body), `429` (rate limited, with a `Retry-After` header), `503` (`capacity_reached`: sandbox capacity reached; `schema_busy`: schema definitions locked by an open run, with a `Retry-After` header).
 
 **SQL errors are not HTTP errors.** A failing user statement returns `200` with `ExecuteResponse.error` set.
 
@@ -107,7 +107,8 @@ interface ExecuteResponse {
   results: StatementResult[];  // one per statement that ran (including the failing one, if any)
   error: SqlError | null;
   committed: boolean;
-  schema: SchemaTree | null;   // present when committed DDL changed the schema
+  schema: SchemaTree | null;   // present when committed DDL changed the schema; null for runs that did not change the structure
+  schema_stale: boolean;       // true when committed DDL changed the schema but the tree could not be loaded: schema is null, the client must call GET /schema
   duration_ms: number;
 }
 
@@ -301,6 +302,7 @@ Each of these **must fail safely** (correct error category, no side effects, no 
 | Session max lifetime | 4 h |
 | Max active sessions | 300 (new ones get 503 after that) |
 | Concurrent runs | 8 |
+| Concurrent schema reads (`MAX_CONCURRENT_INTROSPECTIONS`) | 3 (`GET /schema` answers 503 `schema_busy` at once when all are in use) |
 | Rate limit: create session | 10 / hour / IP |
 | Rate limit: execute | 30 / minute / IP |
 | Reaper interval | 60 s |

@@ -85,27 +85,32 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
   - **New tests:** class fallback cases (`2201B`, `54000`); a session dropped mid-run is `other`/`57P01`, never a timeout; a reset during a run always gives an error and leaves no table (the old assertion could never fail). These checks were proven by temporarily breaking a copy of the code. Both timing-dependent tests passed 30 of 30 runs.
   - Tests: 390 in total, all passing; `ruff check`, `ruff format --check` and `mypy --strict` clean.
 - **Phase 4: schema introspection** (`PLAN.md` P4, branch `feature/schema-introspection`, **not merged**: awaiting the user's code review; commits `d468af1`, `3e248c7` tests, `b56a7ae` test, `a4e6333`, `16a2f01` implementation)
-  - `introspection.py`: `load_schema(pool, settings, session_id) -> SchemaTree` and `SchemaBusy`. Admin pool, read-only transaction, catalog queries only (four flat queries: relations, columns, constraints, indexes; assembled in Python by OID). Tables/constraints/indexes sorted by name in code-point order, columns by `attnum` (gaps kept). `relkind` r/p -> table, v -> view; materialized views, sequences and types are not listed. `SET LOCAL lock_timeout = '1s'`; `LockNotAvailable` -> `SchemaBusy`; XX000 "cache lookup failed" retried once; missing schema -> `SessionNotFound`.
-  - `GET /api/sessions/{id}/schema`: `get_session` first (404 `session_not_found`, no TTL touch); 503 `schema_busy` with `Retry-After: 1`. `/reset` returns the loaded tree (also documents 503).
+  - `introspection.py`: `load_schema(pool, settings, session_id, permits, *, wait) -> SchemaTree` and `SchemaBusy`. Admin pool, read-only transaction, catalog queries only (four flat queries: relations, columns, constraints, indexes; assembled in Python by OID). Tables/constraints/indexes sorted by name in code-point order, columns by `attnum` (gaps kept). `relkind` r/p -> table, v -> view; materialized views, sequences and types are not listed. `SET LOCAL lock_timeout = '1s'`; `LockNotAvailable` -> `SchemaBusy`; XX000 "cache lookup failed" retried once; missing schema -> `SessionNotFound`.
+  - `GET /api/sessions/{id}/schema`: `get_session` first (404 `session_not_found`, no TTL touch); 503 `schema_busy` with `Retry-After: 1`. `/reset` returns the loaded tree (empty tree if the read is busy).
   - `validation.py`: public `ALLOWED_STATEMENT_TYPES` (checked first in `_allowed_label`), `DATA_ONLY_STATEMENTS`, `Statement.changes_schema` computed from the AST.
   - `executor.run_sql`: after a committed run with a schema-changing statement it loads the tree; failure -> `schema=None`, `schema_stale=True`, still committed. `reset_sandbox` returns the tree.
   - `models.py`: `TableKind`, `ConstraintKind` (plain Literal aliases, OpenAPI unchanged); `ExecuteResponse.schema_stale: bool = False`.
-  - SPEC §5.1/§5.2 updated (user-approved): `503 schema_busy`, `schema_stale`.
-  - Tests: 470 in total, all passing with a plain `pytest` (`test_introspection.py` 27 items, `test_api_schema.py` 53 items). `ruff check`, `ruff format --check`, `mypy --strict` clean. The 6 lock/timing tests passed 20 of 20 consecutive runs.
+  - SPEC §5.1/§5.2 (`schema_busy`, `schema_stale`) and §7 (`MAX_CONCURRENT_INTROSPECTIONS`) are synced (user-approved), committed together with this PROGRESS update.
+  - **Review fixes** (commits `d7211f5` tests, `c24b83a` refactor, `7b5c31a` fix, `0c8bcba` fix):
+    - Concurrency limit on schema reads (security): setting `max_concurrent_introspections` (default 3, >= 1), see §7. Each read holds an admin pool connection (max 10) for up to 1 s on a locked sandbox, so parallel `GET /schema` could stall everyone's `/execute`, `/reset` and session creation.
+    - Test for the partitioned-FK filter (`NOT EXISTS ... conparentid` in `CONSTRAINTS`): hidden copies like `c_pid_fkey1` are not listed, a partition's own copy of a parent FK (`q_k_fkey` on `q1`) is. Mutation-checked.
+    - `/reset` no longer fails after the reset happened (empty-tree fallback, see §7); the route no longer documents 503 in OpenAPI.
+    - Cleanups: `load_schema` retry restructured (`_read_with_retry`, no `AssertionError`); comment on why `bool(...)` in `validation._changes_schema` is needed (mypy no-any-return).
+  - Tests: 480 in total, all passing with a plain `pytest` (`test_introspection.py` 30 items, `test_api_schema.py` 58 items, 2 new in `test_config.py`). `ruff check`, `ruff format --check`, `mypy --strict` clean. The 28 lock/reset/semaphore tests passed 20 of 20 consecutive runs.
 
 ## 3. Current Development Status
 
-- **State:** `main` is stable (Phases 0-3, review fixes, SPEC and PLAN syncs; pushed to `origin/main`). Phase 4 is implemented and verified on a feature branch, awaiting the user's code review. Not merged, not pushed.
-- **Branch:** `feature/schema-introspection`, from `main` at `f88df8c`. Head `16a2f01` (plus the docs commit with this file and SPEC, to come). `main` is unchanged.
-- **Last completed task:** Phase 4 implementation (introspection, `GET /schema`, `/execute` and `/reset` hooks, `schema_stale`), SPEC §5 sync (user-approved).
-- **Stability:** a plain `pytest` gives 470 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
+- **State:** `main` is stable (Phases 0-3, review fixes, SPEC and PLAN syncs; pushed to `origin/main`). Phase 4 is implemented and verified on a feature branch, awaiting the user's short re-review after the review fixes. Not merged, not pushed.
+- **Branch:** `feature/schema-introspection`, from `main` at `f88df8c`. Head `0c8bcba` plus the docs commit with SPEC and PROGRESS. `main` is unchanged.
+- **Last completed task:** Phase 4 review fixes (introspection concurrency limit, partitioned-FK test, `/reset` fallback, cleanups); SPEC §5 and §7 synced (user-approved).
+- **Stability:** a plain `pytest` gives 480 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
 
 ## 4. Current Task
 
-**Phase 4: schema introspection** (`PLAN.md` P4), branch `feature/schema-introspection`: implemented and verified, see §2.
+**Phase 4: schema introspection** (`PLAN.md` P4), branch `feature/schema-introspection`: implemented, review fixes applied and verified, see §2.
 
 Remaining:
-1. The user reviews the implementation.
+1. The user re-reviews the review fixes.
 2. Merge `--no-ff` into `main`, rerun the tests on `main`, update this file. Do not push without permission.
 
 Files involved: `backend/app/introspection.py`, `backend/app/api.py`, `backend/app/executor.py`, `backend/app/validation.py`, `backend/app/models.py`, `backend/tests/test_introspection.py`, `backend/tests/test_api_schema.py`.
@@ -126,7 +131,6 @@ Files involved: `backend/app/introspection.py`, `backend/app/api.py`, `backend/a
 - **Disk used by tables dropped within the same run is invisible to the quota until the run ends:** repeated CREATE/INSERT/DROP TABLE in one run can use more disk for a moment than the quota allows (measured: three 8 MB rounds took the database from 7 to 34 MB). A single statement can also write for up to its 2 s timeout. Phase 5.
 - **A session role can still change its own password** (`ALTER ROLE CURRENT_USER PASSWORD 'x'`), which would lock that session out of its own role. PostgreSQL gives a non-superuser setup no way to forbid it. The Phase 2 validator covers it: `AlterRoleStmt` is not on the allowlist. Other self-set role settings (e.g. `work_mem`) also persist until the next reset; runner startup options pin only the four limits.
 - **Concurrent drops of the same sandbox can race.** This happens if the reaper and `DELETE /api/sessions/{id}` hit the same sandbox at the same moment. The loser can fail on `DROP OWNED BY` for a role that no longer exists: the reaper logs it, while the API would return a 500. It's rare and nothing leaks, since the next reaper tick cleans up. Fix it in Phase 5 hardening, for example by locking the session row (`SELECT … FOR UPDATE`) in `_drop_sandbox`. Not with an advisory lock: the advisory lock functions are revoked from `PUBLIC`, including `sandbox_admin`.
-- **`/reset` can return 503 `schema_busy` after the reset already happened,** if an outside transaction locks the new empty schema. Practically impossible, since the reset ends the sandbox's connections.
 - **Prefix stripping is a plain text replace of `sandbox_<key>.`** in deparsed definitions, so a user literal containing that exact text is shortened too. Harmless: names are public.
 - **Memory and response size.** A single huge cell (e.g. `repeat('x', 500000000)`) is loaded into backend memory before being cut to 1000 characters, and there is no cap on total response size (wide rows x 500 rows x 50 statements). Database error text is now cut in the response (1000 characters per field, measured and fixed), but the full text is still received into backend memory before the cut. Validator messages (`validation.py`: pglast syntax errors, and the `forbidden` message, which quotes words or a function name) are not cut to 1000; they are bounded only by the 20,000-character SQL limit. Phase 5.
 - **PostgreSQL log growth (MUST be solved before the public demo).** PostgreSQL writes full error messages to its own log (about 6 MB of log for 6 MB of error text, measured in the review), so repeated requests can fill the disk. Phase 5.
@@ -187,6 +191,8 @@ Files involved: `backend/app/introspection.py`, `backend/app/api.py`, `backend/a
   - **Output conventions:** matviews not listed; generated column `default` is null; `position` = `attnum` (gaps kept); code-point ordering.
   - **Prefix stripping:** `<schema>.` is removed in Python (`pg_get_indexdef` always qualifies; `SET LOCAL search_path` is not enough).
   - **Constraints and indexes:** index `constraint_name` only from contype p/u/x (an FK's `conindid` is the referenced key's index). FK copies created per partition of a referenced partitioned table are hidden (constraint whose parent is on the same table).
+  - **Concurrency limit (`MAX_CONCURRENT_INTROSPECTIONS`, default 3, >= 1):** one `asyncio.Semaphore` per app (`app.state.introspection_permits`, dependency `get_introspection_permits`), no module state. Reason: every read holds an admin pool connection (max 10) for up to 1 s on a locked sandbox; parallel `GET /schema` on a sandbox locked by a ~100 s run could fill the pool and stall `/execute`, `/reset` and session creation. `load_schema` takes the permit itself, so no caller can forget it. `wait=False` (`GET /schema`): raises `SchemaBusy` at once if `permits.locked()`, without touching the pool (race-free: nothing awaits between the check and `async with permits`). `wait=True` (post-commit refresh in `run_sql`, and `reset_sandbox`): they already hold the sandbox's run slot and their result matters. `run_sql` and `reset_sandbox` take an `introspection_permits` argument; the test `Sandbox` helper carries one.
+  - **`/reset` fallback:** if `load_schema` raises `SchemaBusy` after the reset, `reset_sandbox` returns `SchemaTree(tables=[])` and logs a warning (no session ID). The sandbox really is empty, and a 503 would suggest the reset failed. The route does not document 503.
   - **Monkeypatching:** the API and executor call `introspection.load_schema` through the module attribute; a `from … import` would break the tests' monkeypatch.
 - **Type safety:** TypeScript types are generated from FastAPI's OpenAPI schema with `openapi-typescript` and never written by hand.
 - **Sessions in code:**
