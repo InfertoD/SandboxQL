@@ -6,10 +6,33 @@ admin credentials, which use the SANDBOX_ prefix shared with the database init s
 
 import os
 from collections.abc import Mapping
-from typing import Self
+from ipaddress import IPv4Network, IPv6Network, ip_network
+from typing import Annotated, Any, Self
 
 from psycopg.conninfo import make_conninfo
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
+
+# The worst case JSON-escapes every SQL character as a surrogate pair (\ud83d\ude00: 12 bytes),
+# plus the surrounding {"sql": ""}.
+JSON_BYTES_PER_SQL_CHAR = 12
+JSON_BODY_OVERHEAD_BYTES = 64
+
+
+def _networks(value: Any) -> Any:
+    """TRUSTED_PROXIES: comma-separated addresses or networks. Strict parsing: 10.0.0.1/8 is
+    refused rather than guessed at."""
+    if isinstance(value, str):
+        return frozenset(ip_network(part.strip()) for part in value.split(",") if part.strip())
+    return value
+
 
 ENV_ALIASES = {
     "admin_user": "SANDBOX_ADMIN_USER",
@@ -51,6 +74,33 @@ class Settings(BaseModel):
     max_concurrent_runs: int = Field(default=8, gt=0)
     # Schema reads at once; each holds an admin pool connection, for up to 1 s if a table is locked.
     max_concurrent_introspections: int = Field(default=3, gt=0)
+
+    # HTTP edge (SPEC.md §7)
+    rate_limit_create_per_hour: int = Field(default=10, gt=0)
+    rate_limit_execute_per_minute: int = Field(default=30, gt=0)
+    max_body_bytes: int = Field(default=256 * 1024, gt=0)
+    # Proxies whose X-Forwarded-For is believed. A single address is a /32 or /128 network.
+    trusted_proxies: Annotated[frozenset[IPv4Network | IPv6Network], BeforeValidator(_networks)] = (
+        frozenset()
+    )
+
+    @field_validator("trusted_proxies")
+    @classmethod
+    def _no_trust_all(
+        cls, value: frozenset[IPv4Network | IPv6Network]
+    ) -> frozenset[IPv4Network | IPv6Network]:
+        if any(network.prefixlen == 0 for network in value):
+            raise ValueError("trusted_proxies must not trust every address")
+        return value
+
+    @model_validator(mode="after")
+    def _body_fits_the_longest_sql(self) -> Self:
+        needed = JSON_BYTES_PER_SQL_CHAR * self.max_sql_chars + JSON_BODY_OVERHEAD_BYTES
+        if self.max_body_bytes < needed:
+            raise ValueError(
+                f"max_body_bytes must be at least {needed} to hold max_sql_chars of SQL"
+            )
+        return self
 
     @model_validator(mode="after")
     def _idle_ttl_within_lifetime(self) -> Self:
