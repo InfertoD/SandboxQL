@@ -97,7 +97,7 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
     - `/reset` no longer fails after the reset happened (empty-tree fallback, see §7); the route no longer documents 503 in OpenAPI.
     - Cleanups: `load_schema` retry restructured (`_read_with_retry`, no `AssertionError`); comment on why `bool(...)` in `validation._changes_schema` is needed (mypy no-any-return).
   - Tests: 480 in total, all passing with a plain `pytest` (`test_introspection.py` 30 items, `test_api_schema.py` 58 items, 2 new in `test_config.py`). `ruff check`, `ruff format --check`, `mypy --strict` clean. The 28 lock/reset/semaphore tests passed 20 of 20 consecutive runs.
-- **Phase 5 part 1: HTTP hardening** (`PLAN.md` P5 steps 1, 2, 5; branch `feature/http-hardening`, **not merged**, awaiting the user's re-review; 550 tests pass; tests `42801e7` and earlier, then `82e9b94`, `6ec9ceb`, `7deb7f8`, `8b56f7f`, `0fdbad7`; review fixes `21cb95c`, `8651afe` tests, `145fb41`, `8df3bfe`, `ca08450`)
+- **Phase 5 part 1: HTTP hardening** (`PLAN.md` P5 steps 1, 2, 5; **merged into `main` with `5d5bcba`**; 550 tests pass; tests `42801e7` and earlier, then `82e9b94`, `6ec9ceb`, `7deb7f8`, `8b56f7f`, `0fdbad7`; review fixes `21cb95c`, `8651afe` tests, `145fb41`, `8df3bfe`, `ca08450`)
   - `ratelimit.py` (`82e9b94`): `RateLimiter`/`Rule` token bucket per (rate key, bucket); `client_ip`, `rate_key`; `MAX_BUCKETS`, `PRUNE_INTERVAL_SECONDS`.
   - Review fixes: per-/48 aggregate for IPv6 (`145fb41`, tests `21cb95c`/`8651afe`), cap-prune backoff (`8df3bfe`), `@rate_limited` marker on endpoints (`ca08450`, OpenAPI byte-identical).
   - `config.py` (`6ec9ceb`): `RATE_LIMIT_CREATE_PER_HOUR` 10, `RATE_LIMIT_EXECUTE_PER_MINUTE` 30, `MAX_BODY_BYTES` 256 KiB (validator `>= 12 * max_sql_chars + 64`), `TRUSTED_PROXIES` (CIDR networks or addresses, default none, `0.0.0.0/0` and `::/0` refused).
@@ -108,16 +108,14 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 
 ## 3. Current Development Status
 
-- **State:** `main` is stable with Phases 0-4 (at `8d36324`, pushed to `origin/main`). Phase 5 part 1 (HTTP hardening) is implemented and verified on `feature/http-hardening` but **not merged**.
-- **Branch:** `feature/http-hardening` (from `main` at `8d36324`), head `ca08450` plus the uncommitted doc updates (SPEC §5.1/§7/§10, PLAN P5 step 5, this file).
-- **Last completed task:** implemented Phase 5 part 1.
-- **Stability:** on the branch a plain `pytest` gives 550 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean (31 source files). The rate-limit, limits and logging tests (58) passed 20 of 20 consecutive runs. A real `uvicorn app.main:create_app --factory` run printed the run line, no access-log lines and no session ID, and answered 413 to a 300 KB body.
+- **State:** `main` is stable with Phases 0-4 and Phase 5 part 1 (HTTP hardening), merged with `5d5bcba`. Phase 5 parts 2 and 3 are not started.
+- **Branch:** `main`. `feature/http-hardening` was deleted locally after the merge.
+- **Last completed task:** merged Phase 5 part 1 into `main`.
+- **Stability:** on `main` a plain `pytest` gives 550 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean (31 source files).
 
 ## 4. Current Task
 
-**Waiting for the user's re-review of `feature/http-hardening`** (Phase 5 part 1; review fixes `145fb41`, `8df3bfe`, `ca08450` done, 550 tests pass). After approval: merge into `main` with `--no-ff`, re-run the tests on `main`, update this file. No push without permission.
-
-Files involved: `backend/app/ratelimit.py`, `bodylimit.py`, `config.py`, `api.py`, `main.py`, `executor.py`; tests `test_ratelimit.py`, `test_api_limits.py`, `test_logging.py`, `test_config.py`; `tests/conftest.py` (`make_client(peer=)`).
+No active task. The project is waiting for the next one: Phase 5 part 2 (database hardening, see §6).
 
 ## 5. Known Issues & Limitations
 
@@ -153,7 +151,7 @@ Files involved: `backend/app/ratelimit.py`, `bodylimit.py`, `config.py`, `api.py
 ## 6. Next Steps
 
 1. **Phase 5: hardening, limits and the escape suite** (`PLAN.md` P5), split into three independent branches, each from the latest local `main`:
-   1. `feature/http-hardening` (**implemented, awaiting review, see §2 and §4**): rate limiting (P5 step 1), body size limit before parsing (step 2), log hygiene (step 5).
+   1. `feature/http-hardening` (**done, merged with `5d5bcba`**): rate limiting (P5 step 1), body size limit before parsing (step 2), log hygiene (step 5).
    2. Database hardening (later branch):
       - limiting PostgreSQL log growth from large error messages (see §5): **this blocks the public demo**;
       - PostgreSQL's own log also holds SQL text: the default `log_min_error_statement = error` writes each failing statement. Turn it off (or raise it) for the sandbox database, together with the log-growth fix;
