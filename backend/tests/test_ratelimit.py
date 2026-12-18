@@ -11,9 +11,18 @@ controls, so an IPv6 /64 counts as a single client.
 from ipaddress import ip_network
 
 import pytest
-from app.ratelimit import PRUNE_INTERVAL_SECONDS, RateLimiter, Rule, client_ip, rate_key
 
 from app import ratelimit
+from app.ratelimit import (
+    CAP_PRUNE_BACKOFF_SECONDS,
+    IPV6_48_CAPACITY_FACTOR,
+    PRUNE_INTERVAL_SECONDS,
+    RateLimiter,
+    Rule,
+    aggregate_key,
+    client_ip,
+    rate_key,
+)
 
 
 class Clock:
@@ -156,10 +165,141 @@ def test_many_new_addresses_never_grow_the_limiter_past_the_cap(clock: Clock) ->
         assert len(rate) <= 3
 
 
+@pytest.mark.usefixtures("three_buckets_max")
+def test_a_full_limiter_scans_its_buckets_at_most_once_per_backoff(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cap prune is a pass over every bucket (50 000 in production). Repeating it for every
+    new key while nothing can be freed would let a flood of new keys stall the event loop."""
+    rate = limiter(clock)
+    for n in range(3):
+        rate.hit(f"198.51.100.{n}", "execute")
+    prunes = 0
+    real_prune = RateLimiter._prune
+
+    def counting_prune(self: RateLimiter, now: float) -> None:
+        nonlocal prunes
+        prunes += 1
+        real_prune(self, now)
+
+    monkeypatch.setattr(RateLimiter, "_prune", counting_prune)
+
+    assert all(rate.hit(f"203.0.113.{n}", "execute") > 0 for n in range(100))
+    assert prunes <= 1
+
+
+@pytest.mark.usefixtures("three_buckets_max")
+def test_after_the_backoff_a_full_limiter_prunes_again(clock: Clock) -> None:
+    """3 tokens per second: a used bucket is full again after a third of a second, but within
+    the backoff the limiter does not look; after it, the space is freed."""
+    assert CAP_PRUNE_BACKOFF_SECONDS == 1.0
+    rate = limiter(clock, capacity=3, period_seconds=1)
+    for n in range(3):
+        rate.hit(f"198.51.100.{n}", "execute")
+    assert rate.hit("203.0.113.1", "execute") > 0  # cap prune: nothing to free yet
+
+    clock.now = 0.5  # every bucket is full again, but the backoff is still running
+    assert rate.hit("203.0.113.2", "execute") > 0
+
+    clock.now = CAP_PRUNE_BACKOFF_SECONDS
+    assert rate.hit("203.0.113.3", "execute") == 0
+    assert len(rate) == 1
+
+
 def test_the_bucket_cap_is_a_module_constant() -> None:
     """Not an environment setting: it only bounds memory, it is not a product limit."""
     assert isinstance(ratelimit.MAX_BUCKETS, int)
     assert ratelimit.MAX_BUCKETS >= 10_000
+
+
+# ---------------------------------------------------------------- IPv6 /48 aggregate
+# A /48 holds 65 536 /64s and is easy to get for free, so per-/64 limits alone let one person
+# create buckets until the cap is full. Each IPv6 hit therefore also takes a token from its /48,
+# which has IPV6_48_CAPACITY_FACTOR times the capacity over the same period.
+
+SAME_48 = "2001:db8:abcd"
+
+
+def hit_ipv6(rate: RateLimiter, ip: str) -> float:
+    return rate.hit(rate_key(ip), "execute", aggregate=aggregate_key(ip))
+
+
+def test_a_48_shares_a_limit_of_factor_times_the_capacity(clock: Clock) -> None:
+    assert IPV6_48_CAPACITY_FACTOR == 4
+    rate = limiter(clock)  # 3 per minute: the /48 gets 12
+
+    waits = [hit_ipv6(rate, f"{SAME_48}:{n:x}::1") for n in range(100)]
+
+    assert waits[:12] == [0] * 12
+    assert all(wait > 0 for wait in waits[12:])
+    assert len(rate) <= 13  # 12 /64 buckets and the /48: refused /64s get no bucket
+
+
+def test_a_full_48_does_not_affect_another_48(clock: Clock) -> None:
+    rate = limiter(clock)
+    for n in range(20):
+        hit_ipv6(rate, f"{SAME_48}:{n:x}::1")
+
+    assert hit_ipv6(rate, "2001:db8:beef::1") == 0
+
+
+def test_a_hit_refused_by_the_48_takes_nothing_from_the_64(clock: Clock) -> None:
+    rate = limiter(clock)
+    assert hit_ipv6(rate, f"{SAME_48}:1::1") == 0  # its /64 has 2 tokens left, the /48 11
+    for n in range(2, 13):
+        hit_ipv6(rate, f"{SAME_48}:{n:x}::1")  # the /48 is empty
+    assert hit_ipv6(rate, f"{SAME_48}:1::1") > 0
+
+    # 10 s later the /48 has 2 tokens and the /64 2.5. Had the refused hit taken a /64 token,
+    # only one of these would pass.
+    clock.now = 10
+    assert [hit_ipv6(rate, f"{SAME_48}:1::1") for _ in range(2)] == [0, 0]
+
+
+def test_a_hit_refused_by_the_64_takes_nothing_from_the_48(clock: Clock) -> None:
+    rate = limiter(clock)
+    for _ in range(3):
+        hit_ipv6(rate, f"{SAME_48}:1::1")  # the /64 is empty, the /48 has 9 left
+    assert hit_ipv6(rate, f"{SAME_48}:1::1") > 0
+
+    waits = [hit_ipv6(rate, f"{SAME_48}:{n:x}::1") for n in range(2, 12)]
+
+    assert waits[:9] == [0] * 9  # all 9 /48 tokens were still there
+    assert waits[9] > 0
+
+
+def test_the_wait_is_the_longer_of_the_two(clock: Clock) -> None:
+    """The /64 refills one token per 20 s, the /48 one per 5 s."""
+    rate = limiter(clock)
+    for _ in range(3):
+        hit_ipv6(rate, f"{SAME_48}:1::1")
+    for n in range(2, 11):
+        hit_ipv6(rate, f"{SAME_48}:{n:x}::1")  # both are empty now
+    assert hit_ipv6(rate, f"{SAME_48}:1::1") == pytest.approx(20)  # the /64's wait
+
+    clock.now = 18  # the /64 has 0.9 tokens, the /48 is full again (12)
+    for n in range(20, 32):
+        hit_ipv6(rate, f"{SAME_48}:{n:x}::1")  # the /48 is empty again
+    assert hit_ipv6(rate, f"{SAME_48}:1::1") == pytest.approx(5)  # now the /48's wait is longer
+
+
+def test_aggregate_keys() -> None:
+    """IPv4 and non-IP keys have no aggregate: they keep exactly one bucket each."""
+    assert aggregate_key("2001:db8:abcd:12::1") == "2001:db8:abcd::/48"
+    assert aggregate_key("2001:DB8:ABCD:FFFF::1") == "2001:db8:abcd::/48"
+    assert aggregate_key("198.51.100.1") is None
+    assert aggregate_key("::ffff:198.51.100.1") is None
+    assert aggregate_key("testclient") is None
+
+
+def test_ipv4_clients_still_use_one_bucket_each(clock: Clock) -> None:
+    rate = limiter(clock)
+
+    for n in range(100):
+        ip = f"198.51.{n}.1"
+        assert rate.hit(rate_key(ip), "execute", aggregate=aggregate_key(ip)) == 0
+
+    assert len(rate) == 100
 
 
 # ---------------------------------------------------------------- client IP

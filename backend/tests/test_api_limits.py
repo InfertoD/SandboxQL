@@ -180,6 +180,25 @@ def test_every_forwarded_for_line_is_read_in_order(
     assert create([("X-Forwarded-For", "1.2.3.4")]) == 201  # 1.2.3.4's bucket was never used
 
 
+def test_ipv6_clients_share_a_limit_per_48(make_edge_client: Callable[..., TestClient]) -> None:
+    """A /48 holds 65 536 /64s and can be had for free; without a shared /48 limit one person
+    gets a fresh limit per /64. The /48 allows 4 times the per-client limit."""
+    client = make_edge_client(
+        peer=PROXY,
+        rate_limit_create_per_hour=1,
+        trusted_proxies=frozenset({ip_network(PROXY)}),
+    )
+
+    def create(client_ip: str) -> int:
+        response: Response = client.post("/api/sessions", headers={"X-Forwarded-For": client_ip})
+        return response.status_code
+
+    statuses = [create(f"2001:db8:abcd:{n:x}::1") for n in range(1, 8)]
+
+    assert statuses == [201] * 4 + [429] * 3
+    assert create("2001:db8:beef::1") == 201  # another /48
+
+
 def test_rate_limited_is_documented_in_openapi(make_edge_client: Callable[..., TestClient]) -> None:
     paths = make_edge_client().get("/openapi.json").json()["paths"]
 
