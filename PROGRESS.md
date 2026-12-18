@@ -84,7 +84,7 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
   - **Shared types:** `Category` and `ConstraintType` are defined once in `models.py`, used by `SqlError` and imported by `diagnostics.py`. The OpenAPI schema is unchanged.
   - **New tests:** class fallback cases (`2201B`, `54000`); a session dropped mid-run is `other`/`57P01`, never a timeout; a reset during a run always gives an error and leaves no table (the old assertion could never fail). These checks were proven by temporarily breaking a copy of the code. Both timing-dependent tests passed 30 of 30 runs.
   - Tests: 390 in total, all passing; `ruff check`, `ruff format --check` and `mypy --strict` clean.
-- **Phase 4: schema introspection** (`PLAN.md` P4, branch `feature/schema-introspection`, **not merged**: awaiting the user's code review; commits `d468af1`, `3e248c7` tests, `b56a7ae` test, `a4e6333`, `16a2f01` implementation)
+- **Phase 4: schema introspection** (`PLAN.md` P4, branch `feature/schema-introspection`, **merged into `main`** with `d18e84c` (`--no-ff`) after code review; 480 tests pass on `main`; commits `d468af1`, `3e248c7` tests, `b56a7ae` test, `a4e6333`, `16a2f01` implementation)
   - `introspection.py`: `load_schema(pool, settings, session_id, permits, *, wait) -> SchemaTree` and `SchemaBusy`. Admin pool, read-only transaction, catalog queries only (four flat queries: relations, columns, constraints, indexes; assembled in Python by OID). Tables/constraints/indexes sorted by name in code-point order, columns by `attnum` (gaps kept). `relkind` r/p -> table, v -> view; materialized views, sequences and types are not listed. `SET LOCAL lock_timeout = '1s'`; `LockNotAvailable` -> `SchemaBusy`; XX000 "cache lookup failed" retried once; missing schema -> `SessionNotFound`.
   - `GET /api/sessions/{id}/schema`: `get_session` first (404 `session_not_found`, no TTL touch); 503 `schema_busy` with `Retry-After: 1`. `/reset` returns the loaded tree (empty tree if the read is busy).
   - `validation.py`: public `ALLOWED_STATEMENT_TYPES` (checked first in `_allowed_label`), `DATA_ONLY_STATEMENTS`, `Statement.changes_schema` computed from the AST.
@@ -100,20 +100,14 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 
 ## 3. Current Development Status
 
-- **State:** `main` is stable (Phases 0-3, review fixes, SPEC and PLAN syncs; pushed to `origin/main`). Phase 4 is implemented and verified on a feature branch, awaiting the user's short re-review after the review fixes. Not merged, not pushed.
-- **Branch:** `feature/schema-introspection`, from `main` at `f88df8c`. Head `0c8bcba` plus the docs commit with SPEC and PROGRESS. `main` is unchanged.
-- **Last completed task:** Phase 4 review fixes (introspection concurrency limit, partitioned-FK test, `/reset` fallback, cleanups); SPEC §5 and §7 synced (user-approved).
-- **Stability:** a plain `pytest` gives 480 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
+- **State:** `main` is stable with Phases 0-4 (plus review fixes and SPEC/PLAN syncs). Phase 4 was merged with `d18e84c`. Local `main` is **ahead of `origin/main` and not pushed** (no push without the user's permission).
+- **Branch:** `main`. The local branch `feature/schema-introspection` was deleted after the merge.
+- **Last completed task:** merged Phase 4 (schema introspection) into `main`, after recording the code review notes as known issues (§5).
+- **Stability:** on `main`, a plain `pytest` gives 480 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
 
 ## 4. Current Task
 
-**Phase 4: schema introspection** (`PLAN.md` P4), branch `feature/schema-introspection`: implemented, review fixes applied and verified, see §2.
-
-Remaining:
-1. The user re-reviews the review fixes.
-2. Merge `--no-ff` into `main`, rerun the tests on `main`, update this file. Do not push without permission.
-
-Files involved: `backend/app/introspection.py`, `backend/app/api.py`, `backend/app/executor.py`, `backend/app/validation.py`, `backend/app/models.py`, `backend/tests/test_introspection.py`, `backend/tests/test_api_schema.py`.
+No active task: the project is waiting for the next task (Phase 5, see §6).
 
 ## 5. Known Issues & Limitations
 
@@ -147,8 +141,11 @@ Files involved: `backend/app/introspection.py`, `backend/app/api.py`, `backend/a
 
 ## 6. Next Steps
 
-1. User code review of Phase 4, then merge `feature/schema-introspection` into `main` (`--no-ff`, no push without permission).
-2. Phase 5 (hardening), then 6 -> 9 (frontend, CI, deployment). Phase 5 must include limiting PostgreSQL log growth from large error messages (see §5); this blocks the public demo.
+1. **Phase 5: hardening, limits and the escape suite** (`PLAN.md` P5), on a new branch from `main`. Besides the plan's tasks, it must include:
+   - limiting PostgreSQL log growth from large error messages (see §5): **this blocks the public demo**;
+   - the Phase 4 review notes in §5 (non-hanging busy test, upper bound for `MAX_CONCURRENT_INTROSPECTIONS`, broader `/reset` fallback, fixture semaphore from settings);
+   - the other Phase 5 items in §5 (quota during drop/recreate, memory and response size, whole-run time limit, concurrent drop race).
+2. Then Phases 6 -> 9 (frontend, CI, deployment).
 
 ## 7. Important Technical Decisions
 
