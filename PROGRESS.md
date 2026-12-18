@@ -100,14 +100,41 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 
 ## 3. Current Development Status
 
-- **State:** `main` is stable with Phases 0-4 (plus review fixes and SPEC/PLAN syncs). Phase 4 was merged with `d18e84c`. Local `main` is **ahead of `origin/main` and not pushed** (no push without the user's permission).
-- **Branch:** `main`. The local branch `feature/schema-introspection` was deleted after the merge.
-- **Last completed task:** merged Phase 4 (schema introspection) into `main`, after recording the code review notes as known issues (§5).
-- **Stability:** on `main`, a plain `pytest` gives 480 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
+- **State:** `main` is stable with Phases 0-4 (plus review fixes and SPEC/PLAN syncs). Phase 4 was merged with `d18e84c`; `main` was pushed to `origin/main` with the user's permission (both at `8d36324`). Phase 5 is under way on a feature branch.
+- **Branch:** `feature/http-hardening` (from `main` at `8d36324`), head `dacbf6b`. It is **intentionally red**: only failing tests, no implementation (TDD step 2).
+- **Last completed task:** merged Phase 4 (schema introspection) into `main` and pushed it. Then wrote the failing tests for Phase 5 part 1.
+- **Stability:** `main`: a plain `pytest` gives 480 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean. Branch: 480 existing tests still pass, 23 new tests fail for the right reason, and `test_ratelimit.py` fails at collection (module missing); ruff clean, mypy shows only the expected missing-module/missing-setting errors.
 
 ## 4. Current Task
 
-No active task: the project is waiting for the next task (Phase 5, see §6).
+**Phase 5, part 1: HTTP hardening** (`PLAN.md` P5 steps 1, 2 and 5: rate limiting, body size limit before parsing, log hygiene). Branch `feature/http-hardening`. Phase 5 is split into three independent branches (see §6); nothing in Phase 5 is complete yet.
+
+**Done (commit `dacbf6b`, `test(back): specify rate limiting, the body size limit and log hygiene`; tests only):**
+- `tests/test_ratelimit.py` (unit, no DB): `app.ratelimit.RateLimiter(rules, clock)`, `Rule(capacity, period_seconds)`, `.hit(ip, bucket)` -> 0 or seconds to wait. Token bucket: burst up to capacity, gradual refill, refused hits do not consume, no saving beyond capacity, separate IPs and buckets, idle full buckets pruned at most every `PRUNE_INTERVAL_SECONDS`. `client_ip(peer, forwarded_for, trusted_proxies)`: `X-Forwarded-For` is used only from a trusted peer (rightmost untrusted entry); falls back to the peer when missing, empty, garbage or only proxies; IPv6 normalised; `"unknown"` without a peer.
+- `tests/test_api_limits.py` (HTTP, real DB):
+  - rate limit: create 10/hour and execute 30/minute per IP (tests use lower overrides); 429 `rate_limited` with `Retry-After`; a refused create reaches no database; the limit applies before body validation and session lookup; separate buckets; health, GET session, GET schema, reset and delete are never limited, even with both limits used up; a spoofed `X-Forwarded-For` is ignored; per-client limits behind a trusted proxy; 429 documented in OpenAPI.
+  - body limit: 1 MB invalid JSON gives 413 `payload_too_large` (not 422) on create and execute; a chunked upload is limited while streaming; the limit is inclusive; the longest allowed SQL fully JSON-escaped (~240 KB) fits the default, 1 byte over the default is refused.
+- `tests/test_logging.py`: one INFO `outcome=<committed|rolled_back|rejected> ... duration_ms=` line per run; no SQL text, client IP (visitor or proxy) or session ID in any server log record across runs, 413, 429, 422 and 404.
+- `tests/test_config.py`: defaults, `TRUSTED_PROXIES` comma-separated parsing, invalid entries and networks rejected, limits must be positive.
+- Two guard tests that passed at first (other routes not limited; longest SQL fits) were strengthened to first prove their limit is in force.
+
+**Design decisions taken in the tests, pending the user's confirmation:**
+- New settings: `RATE_LIMIT_CREATE_PER_HOUR` (10), `RATE_LIMIT_EXECUTE_PER_MINUTE` (30), `MAX_BODY_BYTES` (256 KiB, all routes), `TRUSTED_PROXIES` (comma-separated IP addresses, default none).
+- Rate limit only on `POST /sessions` and `POST /execute`, checked before body validation and session lookup. `Retry-After` = seconds until the next token.
+- The run log line holds outcome and duration only. `PLAN.md` P5 step 5 says logs hold the session ID, but §7 makes the session ID a secret that is never logged: the tests follow §7.
+- SPEC §7 will need a user-approved edit for the new settings after implementation.
+
+**Research done (researcher agent), implementation notes:**
+- Body limit: a pure ASGI middleware, outermost, so 413 wins over 429. Content-Length over the limit: answer 413 without reading the body. Otherwise count bytes in a wrapped `receive` and raise `starlette.exceptions.HTTPException(413)`; a custom exception is turned into a 400 by FastAPI's body parser. TestClient sends a generator body as one chunked message.
+- Rate limit: a plain `Depends` runs after FastAPI parses a JSON body, so malformed JSON sent as `application/json` would get a free 422. Use an `APIRoute` subclass that checks the limit before the handler (verified). The test now sends that request with the JSON content type.
+- `client_ip` must accept a peer that is not an IP (TestClient's default `"testclient"`). `PRUNE_INTERVAL_SECONDS` must lie between 20 and 1200 s for the prune test. `Retry-After = ceil(wait)`.
+- `TRUSTED_PROXIES`: `Annotated[frozenset[IPv4Address | IPv6Address], BeforeValidator(<split on commas>)]`; networks and garbage are rejected.
+- Run log line: at the end of `executor.run_sql`, `outcome` is `committed`, `rolled_back`, `rejected` (refused by validation) or `empty` (no statements; test added). The app configures no logging, so production needs logging set to INFO for the `app` loggers to see it.
+- No existing test comes near the default limits (at most 2 creates and 4 runs per client).
+
+**Remaining:** the user's approval of the decisions above. Then implement (TDD step 5): `app/ratelimit.py`, new `Settings` fields and parsing, the body-size middleware, the 429 route class and OpenAPI docs, the run log line in `executor`. Then run the `documenter` agent, review, and merge with `--no-ff`.
+
+**Files involved:** `backend/app/ratelimit.py` (new), `config.py`, `api.py`, `main.py`, `executor.py`, `models.py` (if a 429/413 model is needed); tests `backend/tests/test_ratelimit.py`, `test_api_limits.py`, `test_logging.py`, `test_config.py`.
 
 ## 5. Known Issues & Limitations
 
@@ -141,10 +168,15 @@ No active task: the project is waiting for the next task (Phase 5, see §6).
 
 ## 6. Next Steps
 
-1. **Phase 5: hardening, limits and the escape suite** (`PLAN.md` P5), on a new branch from `main`. Besides the plan's tasks, it must include:
-   - limiting PostgreSQL log growth from large error messages (see §5): **this blocks the public demo**;
-   - the Phase 4 review notes in §5 (non-hanging busy test, upper bound for `MAX_CONCURRENT_INTROSPECTIONS`, broader `/reset` fallback, fixture semaphore from settings);
-   - the other Phase 5 items in §5 (quota during drop/recreate, memory and response size, whole-run time limit, concurrent drop race).
+1. **Phase 5: hardening, limits and the escape suite** (`PLAN.md` P5), split into three independent branches, each from the latest local `main`:
+   1. `feature/http-hardening` (**current, tests written, see §4**): rate limiting (P5 step 1), body size limit before parsing (step 2), log hygiene (step 5).
+   2. Database hardening (later branch):
+      - limiting PostgreSQL log growth from large error messages (see §5): **this blocks the public demo**;
+      - quota during drop/recreate in one run, concurrent drop race, whole-run time limit, memory and response size (all in §5).
+   3. Acceptance suites (later branch):
+      - `test_security.py`: every SPEC §6.5 scenario, some bypassing the validator;
+      - `test_limits.py`: one test per SPEC §7 row;
+      - the Phase 4 review notes in §5 (non-hanging busy test, upper bound for `MAX_CONCURRENT_INTROSPECTIONS`, broader `/reset` fallback, fixture semaphore from settings).
 2. Then Phases 6 -> 9 (frontend, CI, deployment).
 
 ## 7. Important Technical Decisions
