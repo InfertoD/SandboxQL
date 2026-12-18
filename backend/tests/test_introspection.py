@@ -4,7 +4,12 @@ Every expected string below is PostgreSQL 16's own output (format_type, pg_get_e
 pg_get_constraintdef, pg_get_indexdef), checked against the real database. Objects are created
 through the executor, exactly as a user would create them.
 
-Ordering contract: tables, constraints and indexes are sorted by name; columns by position.
+Ordering contract: tables, constraints and indexes are sorted by name in code-point order (the "C"
+collation: "B" < "C" < "a"), independent of the database's locale; columns by position.
+
+Locks: reading index definitions, CHECK and EXCLUDE definitions waits for another transaction's
+ACCESS EXCLUSIVE lock (for example an open ALTER TABLE). Introspection waits at most 1 s, then
+raises SchemaBusy. It never returns a partial or guessed tree (user decision, 2026-12-18).
 """
 
 import asyncio
@@ -13,7 +18,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
-from app.introspection import load_schema
+from app.introspection import SchemaBusy, load_schema
 
 from app import sessions
 from app.config import Settings
@@ -297,6 +302,7 @@ async def test_internal_schema_name_never_appears(sandbox: Sandbox) -> None:
     as_json = (await tree_of(sandbox)).model_dump_json()
 
     assert schema_name(sandbox.settings, sandbox.id) not in as_json
+    # Only meaningful because BOOKSTORE has no name or literal containing "sandbox_".
     assert "sandbox_" not in as_json
 
 
@@ -309,6 +315,23 @@ async def test_tables_are_sorted_by_name(sandbox: Sandbox) -> None:
     )
 
     assert [t.name for t in (await tree_of(sandbox)).tables] == ["alpha", "mid", "zeta"]
+
+
+async def test_mixed_case_names_sort_in_code_point_order(sandbox: Sandbox) -> None:
+    """A locale-aware sort would give a, B, C. Code-point order is the same on every server."""
+    await sandbox.ok('CREATE TABLE "B" (x int); CREATE TABLE a (x int); CREATE TABLE "C" (x int)')
+
+    assert [t.name for t in (await tree_of(sandbox)).tables] == ["B", "C", "a"]
+
+
+async def test_table_without_columns_is_listed(sandbox: Sandbox) -> None:
+    """PostgreSQL allows a table with no columns. Assembling the tree with an inner join on columns
+    would silently drop it."""
+    await sandbox.ok("CREATE TABLE e ()")
+
+    assert (await tree_of(sandbox)).tables == [
+        TableInfo(name="e", kind="table", columns=[], constraints=[], indexes=[])
+    ]
 
 
 async def test_partitioned_table_and_its_partitions_are_tables(sandbox: Sandbox) -> None:
@@ -332,6 +355,36 @@ async def test_partitioned_table_and_its_partitions_are_tables(sandbox: Sandbox)
         "CREATE UNIQUE INDEX measurements_pkey ON ONLY measurements USING btree (city, at)"
     )
     assert parent_index.constraint_name == "measurements_pkey"
+    # The partition gets its own copy of the primary key, with its own name and index.
+    assert table(tree, "measurements_2026") == TableInfo(
+        name="measurements_2026",
+        kind="table",
+        columns=[
+            column("city", 1, "text", nullable=False),
+            column("at", 2, "date", nullable=False),
+        ],
+        constraints=[
+            ConstraintInfo(
+                name="measurements_2026_pkey",
+                type="primary_key",
+                columns=["city", "at"],
+                definition="PRIMARY KEY (city, at)",
+                references=None,
+            )
+        ],
+        indexes=[
+            IndexInfo(
+                name="measurements_2026_pkey",
+                definition=(
+                    "CREATE UNIQUE INDEX measurements_2026_pkey ON measurements_2026 "
+                    "USING btree (city, at)"
+                ),
+                is_unique=True,
+                is_primary=True,
+                constraint_name="measurements_2026_pkey",
+            )
+        ],
+    )
 
 
 async def test_sequences_types_and_materialized_views_are_not_listed(sandbox: Sandbox) -> None:
@@ -372,6 +425,17 @@ async def test_names_are_returned_exactly_as_stored(sandbox: Sandbox) -> None:
     )
 
 
+async def test_dotted_quoted_names_survive_prefix_stripping(sandbox: Sandbox) -> None:
+    """The internal schema prefix must be removed as `<schema>.`, never by cutting at the first or
+    last dot: `"a.b"` and `"i.j"` are single names."""
+    await sandbox.ok('CREATE TABLE "a.b" (x int); CREATE INDEX "i.j" ON "a.b" (x)')
+
+    dotted = table(await tree_of(sandbox), "a.b")
+
+    (index,) = dotted.indexes
+    assert (index.name, index.definition) == ("i.j", 'CREATE INDEX "i.j" ON "a.b" USING btree (x)')
+
+
 async def test_sandbox_tables_named_like_catalogs_do_not_confuse_introspection(
     sandbox: Sandbox,
 ) -> None:
@@ -392,7 +456,8 @@ async def test_sandbox_tables_named_like_catalogs_do_not_confuse_introspection(
     assert [t.name for t in tree.tables] == catalogs
     for info in tree.tables:
         assert info.columns == [column("x", 1, "integer")]
-        assert info.constraints == info.indexes == []
+        assert info.constraints == []
+        assert info.indexes == []
 
 
 # ---------------------------------------------------------------- columns
@@ -554,19 +619,74 @@ async def test_dropped_session_raises_session_not_found(sandbox: Sandbox) -> Non
         await tree_of(sandbox)
 
 
+# A table whose definitions need every function that can wait for a lock: an index
+# (pg_get_indexdef), a CHECK (pg_get_constraintdef) and a column default (pg_get_expr).
+LOCK_SENSITIVE_TABLE = (
+    "CREATE TABLE t (a int DEFAULT 7 CONSTRAINT t_a_check CHECK (a > 0), b text);"
+    "CREATE INDEX t_b_idx ON t (b)"
+)
+LOCK_SENSITIVE_TREE = SchemaTree(
+    tables=[
+        TableInfo(
+            name="t",
+            kind="table",
+            columns=[column("a", 1, "integer", default="7"), column("b", 2, "text")],
+            constraints=[
+                ConstraintInfo(
+                    name="t_a_check",
+                    type="check",
+                    columns=["a"],
+                    definition="CHECK ((a > 0))",
+                    references=None,
+                )
+            ],
+            indexes=[
+                IndexInfo(
+                    name="t_b_idx",
+                    definition="CREATE INDEX t_b_idx ON t USING btree (b)",
+                    is_unique=False,
+                    is_primary=False,
+                    constraint_name=None,
+                )
+            ],
+        )
+    ]
+)
+
+
 async def test_uncommitted_changes_are_invisible_and_do_not_block(
     sandbox: Sandbox, connect_as_session: Callable[[UUID], psycopg.Connection]
 ) -> None:
-    """A run in progress holds an ACCESS EXCLUSIVE lock after ALTER TABLE. Introspection reads the
-    catalogs, so it shows the last committed state at once instead of waiting for that lock."""
-    await sandbox.ok("CREATE TABLE t (a int)")
+    """A run in progress that creates objects (CREATE INDEX takes only a SHARE lock, which does not
+    conflict with reading definitions) must neither show up half-done nor delay the sidebar."""
+    await sandbox.ok(LOCK_SENSITIVE_TABLE)
+    conn = connect_as_session(sandbox.id)
+
+    with conn.transaction():
+        conn.execute("CREATE INDEX t_pending_idx ON t (a)")
+        conn.execute("CREATE TABLE not_yet (x int)")
+        async with asyncio.timeout(3):
+            tree = await tree_of(sandbox)
+        raise psycopg.Rollback  # leave the transaction without committing it
+
+    assert tree == LOCK_SENSITIVE_TREE
+
+
+async def test_locked_table_raises_schema_busy_instead_of_waiting(
+    sandbox: Sandbox, connect_as_session: Callable[[UUID], psycopg.Connection]
+) -> None:
+    """An open ALTER TABLE holds an ACCESS EXCLUSIVE lock, and the committed definitions of `t`
+    cannot be read until it ends. Introspection gives up after its short lock timeout (1 s, well
+    inside the 3 s limit here) with SchemaBusy, rather than hang or return a partial tree. Once
+    the lock is gone, the committed tree is readable again."""
+    await sandbox.ok(LOCK_SENSITIVE_TABLE)
     conn = connect_as_session(sandbox.id)
 
     with conn.transaction():
         conn.execute("ALTER TABLE t ADD COLUMN pending int")
-        conn.execute("CREATE TABLE not_yet (x int)")
         async with asyncio.timeout(3):
-            tree = await tree_of(sandbox)
+            with pytest.raises(SchemaBusy):
+                await tree_of(sandbox)
+        raise psycopg.Rollback  # leave the transaction without committing it
 
-    assert [t.name for t in tree.tables] == ["t"]
-    assert table(tree, "t").columns == [column("a", 1, "integer")]
+    assert await tree_of(sandbox) == LOCK_SENSITIVE_TREE
