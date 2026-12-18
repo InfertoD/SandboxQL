@@ -24,6 +24,7 @@ SCRIPTS = {
     "committed": "SELECT 'marker-committed-7f3a'",
     "rolled_back": "INSERT INTO marker_missing_table_7f3a VALUES (1)",
     "rejected": "SET ROLE marker_role_7f3a",
+    "empty": "-- marker-empty-7f3a",  # no statements: nothing ran, nothing to commit
 }
 SECRETS = ["7f3a", VISITOR, PROXY]
 
@@ -37,7 +38,7 @@ def client(settings: Settings) -> Iterator[TestClient]:
         settings.model_copy(
             update={
                 "trusted_proxies": frozenset({ip_address(PROXY)}),
-                "rate_limit_execute_per_minute": 3,
+                "rate_limit_execute_per_minute": len(SCRIPTS),
             }
         )
     )
@@ -58,8 +59,9 @@ def formatted(record: logging.LogRecord) -> str:
 def test_runs_are_logged_with_outcome_and_duration_only(
     client: TestClient, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """One line per run says whether it committed, rolled back or was rejected before reaching
-    the database, and how long it took: enough to operate the demo, nothing about the visitor."""
+    """One line per run says whether it committed, rolled back, was rejected before reaching the
+    database or held no statements, and how long it took: enough to operate the demo, nothing
+    about the visitor."""
     caplog.set_level(logging.DEBUG)
     session_id = client.post("/api/sessions").json()["session_id"]
 

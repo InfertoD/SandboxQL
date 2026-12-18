@@ -96,7 +96,11 @@ def test_the_limit_applies_before_the_body_or_the_session_is_checked(
     unknown = "/api/sessions/00000000-0000-4000-8000-000000000000/execute"
 
     assert client.post(unknown, json={"sql": "SELECT 1"}).status_code == 404
-    assert client.post(unknown, content=b"not json").status_code == 422
+    # Sent as JSON, so it fails while the body is parsed, which happens before plain dependencies.
+    malformed = client.post(
+        unknown, content=b"not json", headers={"Content-Type": "application/json"}
+    )
+    assert malformed.status_code == 422
     assert_rate_limited(client.post(unknown, json={"sql": "SELECT 1"}), max_wait_seconds=30)
 
 
