@@ -269,7 +269,8 @@ def test_a_hit_refused_by_the_64_takes_nothing_from_the_48(clock: Clock) -> None
 
 
 def test_the_wait_is_the_longer_of_the_two(clock: Clock) -> None:
-    """The /64 refills one token per 20 s, the /48 one per 5 s."""
+    """The /64 refills one token per 20 s, the /48 one per 5 s. When both refuse, the /64 waits
+    longer; when only the /48 refuses, its wait is the answer, not the /64's zero."""
     rate = limiter(clock)
     for _ in range(3):
         hit_ipv6(rate, f"{SAME_48}:1::1")
@@ -277,10 +278,10 @@ def test_the_wait_is_the_longer_of_the_two(clock: Clock) -> None:
         hit_ipv6(rate, f"{SAME_48}:{n:x}::1")  # both are empty now
     assert hit_ipv6(rate, f"{SAME_48}:1::1") == pytest.approx(20)  # the /64's wait
 
-    clock.now = 18  # the /64 has 0.9 tokens, the /48 is full again (12)
-    for n in range(20, 32):
+    clock.now = 20  # the /64 has 1 token again, the /48 has 4
+    for n in range(20, 24):
         hit_ipv6(rate, f"{SAME_48}:{n:x}::1")  # the /48 is empty again
-    assert hit_ipv6(rate, f"{SAME_48}:1::1") == pytest.approx(5)  # now the /48's wait is longer
+    assert hit_ipv6(rate, f"{SAME_48}:1::1") == pytest.approx(5)  # only the /48 refuses
 
 
 def test_aggregate_keys() -> None:
