@@ -5,7 +5,7 @@ X-Forwarded-For only from a trusted proxy, and `rate_key` groups the addresses o
 controls (an IPv6 /64). Each (key, bucket) pair has a token bucket that refills continuously.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 
@@ -14,6 +14,9 @@ PRUNE_INTERVAL_SECONDS = 300.0
 # Bounds memory. At the cap new clients are refused: evicting a half-empty bucket instead would
 # hand its client fresh tokens (SPEC.md §10). Read at each hit, so tests can lower it.
 MAX_BUCKETS = 50_000
+# An IPv6 /48 (65 536 /64s, free to get) shares one bucket with this many times the capacity of
+# a single client, so one person cannot open a fresh /64 bucket per request.
+IPV6_48_CAPACITY_FACTOR = 4
 
 IPNetwork = IPv4Network | IPv6Network
 
@@ -32,6 +35,16 @@ class Rule:
 class _Bucket:
     tokens: float
     updated: float
+    capacity: float
+    tokens_per_second: float
+
+    def available(self, now: float) -> float:
+        return min(self.capacity, self.tokens + (now - self.updated) * self.tokens_per_second)
+
+    def wait(self, now: float) -> float:
+        """0 if a token is free, else the seconds until one is."""
+        tokens = self.available(now)
+        return 0.0 if tokens >= 1 else (1 - tokens) / self.tokens_per_second
 
 
 class RateLimiter:
@@ -44,41 +57,51 @@ class RateLimiter:
     def __len__(self) -> int:
         return len(self._buckets)
 
-    def hit(self, key: str, bucket: str) -> float:
-        """Take a token for `key`. Returns 0 if allowed, else the seconds until a token is free.
-        A refused hit takes nothing."""
+    def hit(self, key: str, bucket: str, *, aggregate: str | None = None) -> float:
+        """Take a token for `key`, and for `aggregate` (an IPv6 /48) if given, which has
+        IPV6_48_CAPACITY_FACTOR times the capacity. All or nothing: a refused hit takes no token
+        and creates no bucket. Returns 0 if allowed, else the seconds until it would be."""
         rule = self._rules[bucket]
         now = self._clock()
         if now >= self._next_prune:
             self._prune(now)
 
-        state = self._buckets.get((key, bucket))
-        if state is None:
-            if len(self._buckets) >= MAX_BUCKETS:
-                self._prune(now)
-                if len(self._buckets) >= MAX_BUCKETS:
-                    return 1 / rule.tokens_per_second
-            state = self._buckets[key, bucket] = _Bucket(tokens=rule.capacity, updated=now)
-        else:
-            state.tokens = self._tokens(state, rule, now)
+        capacities = {(key, bucket): rule.capacity}
+        if aggregate is not None:
+            capacities[aggregate, bucket] = rule.capacity * IPV6_48_CAPACITY_FACTOR
+        if not self._has_room(capacities.keys(), now):
+            return 1 / rule.tokens_per_second
+
+        states = {
+            pair: self._buckets.get(pair)
+            or _Bucket(capacity, now, capacity, capacity / rule.period_seconds)
+            for pair, capacity in capacities.items()
+        }
+        wait = max(state.wait(now) for state in states.values())
+        if wait > 0:
+            return wait
+        for pair, state in states.items():
+            state.tokens = state.available(now) - 1
             state.updated = now
+            self._buckets[pair] = state
+        return 0.0
 
-        if state.tokens >= 1:
-            state.tokens -= 1
-            return 0.0
-        return (1 - state.tokens) / rule.tokens_per_second
+    def _has_room(self, pairs: Collection[tuple[str, str]], now: float) -> bool:
+        """Whether the buckets this hit needs fit under MAX_BUCKETS, pruning at once if not."""
 
-    @staticmethod
-    def _tokens(state: _Bucket, rule: Rule, now: float) -> float:
-        refilled = state.tokens + (now - state.updated) * rule.tokens_per_second
-        return min(float(rule.capacity), refilled)
+        def fits() -> bool:
+            missing = sum(pair not in self._buckets for pair in pairs)
+            return len(self._buckets) + missing <= MAX_BUCKETS
+
+        if fits():
+            return True
+        self._prune(now)
+        return fits()
 
     def _prune(self, now: float) -> None:
         self._next_prune = now + PRUNE_INTERVAL_SECONDS
         full = [
-            pair
-            for pair, state in self._buckets.items()
-            if self._tokens(state, self._rules[pair[1]], now) >= self._rules[pair[1]].capacity
+            pair for pair, state in self._buckets.items() if state.available(now) >= state.capacity
         ]
         for pair in full:
             del self._buckets[pair]
@@ -118,6 +141,14 @@ def client_ip(
             if not _is_trusted(address, trusted_proxies):
                 return str(address)
     return str(peer_address)
+
+
+def aggregate_key(ip: str) -> str | None:
+    """The shared bucket key for an IPv6 client: its /48. None for IPv4 and non-IP keys."""
+    address = _parse_ip(ip)
+    if isinstance(address, IPv6Address):
+        return str(ip_network((address, 48), strict=False))
+    return None
 
 
 def rate_key(ip: str) -> str:

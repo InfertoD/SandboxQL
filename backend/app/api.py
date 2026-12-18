@@ -26,7 +26,7 @@ from app.models import (
     SchemaTree,
     SessionInfo,
 )
-from app.ratelimit import RateLimiter, client_ip, rate_key
+from app.ratelimit import RateLimiter, aggregate_key, client_ip, rate_key
 from app.sessions import Session, SessionLimitReached, SessionNotFound
 
 logger = logging.getLogger(__name__)
@@ -52,8 +52,8 @@ class RateLimitedRoute(APIRoute):
             peer = request.client.host if request.client else None
             # Every header line, in order: a client's own line must not hide the proxy's.
             forwarded = ", ".join(request.headers.getlist("x-forwarded-for"))
-            key = rate_key(client_ip(peer, forwarded, settings.trusted_proxies))
-            wait = limiter.hit(key, bucket)
+            ip = client_ip(peer, forwarded, settings.trusted_proxies)
+            wait = limiter.hit(rate_key(ip), bucket, aggregate=aggregate_key(ip))
             if wait > 0:
                 raise HTTPException(
                     429,
