@@ -129,11 +129,15 @@ def connect_as_session(settings: Settings) -> Iterator[Callable[[UUID], psycopg.
 
 @pytest.fixture
 def make_client(settings: Settings) -> Iterator[Callable[..., TestClient]]:
-    """Build a started TestClient with optional setting overrides, e.g. max_active_sessions=1."""
+    """Build a started TestClient with optional setting overrides, e.g. max_active_sessions=1.
+
+    `peer` is the client address the app sees, as if the TCP connection came from there."""
     clients: list[TestClient] = []
 
-    def make(**overrides: Any) -> TestClient:
-        test_client = TestClient(create_app(settings.model_copy(update=overrides)))
+    def make(peer: str = "testclient", **overrides: Any) -> TestClient:
+        test_client = TestClient(
+            create_app(settings.model_copy(update=overrides)), client=(peer, 50000)
+        )
         test_client.__enter__()
         clients.append(test_client)
         return test_client

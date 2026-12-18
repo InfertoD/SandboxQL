@@ -7,7 +7,7 @@ peer address is set explicitly, the way a real connection would arrive.
 
 import json
 from collections.abc import Callable, Iterator
-from ipaddress import ip_address
+from ipaddress import ip_network
 from typing import Any
 
 import psycopg
@@ -16,7 +16,6 @@ from fastapi.testclient import TestClient
 from httpx import Response
 
 from app.config import Settings
-from app.main import create_app
 
 pytestmark = pytest.mark.usefixtures("clean_sandboxes")
 
@@ -25,19 +24,13 @@ PROXY = "10.0.0.1"
 
 
 @pytest.fixture
-def make_edge_client(settings: Settings) -> Iterator[Callable[..., TestClient]]:
-    """A started client whose requests come from `peer`, with setting overrides."""
-    clients: list[TestClient] = []
+def make_edge_client(make_client: Callable[..., TestClient]) -> Callable[..., TestClient]:
+    """conftest's make_client, with requests coming from PEER unless told otherwise."""
 
     def make(peer: str = PEER, **overrides: Any) -> TestClient:
-        client = TestClient(create_app(settings.model_copy(update=overrides)), client=(peer, 50000))
-        client.__enter__()
-        clients.append(client)
-        return client
+        return make_client(peer=peer, **overrides)
 
-    yield make
-    for client in clients:
-        client.__exit__(None, None, None)
+    return make
 
 
 def new_session_url(client: TestClient) -> str:
@@ -153,7 +146,7 @@ def test_behind_a_trusted_proxy_each_client_has_its_own_limit(
     client = make_edge_client(
         peer=PROXY,
         rate_limit_create_per_hour=1,
-        trusted_proxies=frozenset({ip_address(PROXY)}),
+        trusted_proxies=frozenset({ip_network(PROXY)}),
     )
 
     def create(client_ip: str) -> int:
@@ -163,6 +156,28 @@ def test_behind_a_trusted_proxy_each_client_has_its_own_limit(
     assert create("203.0.113.1") == 201
     assert create("203.0.113.2") == 201
     assert create("203.0.113.1") == 429
+
+
+def test_every_forwarded_for_line_is_read_in_order(
+    make_edge_client: Callable[..., TestClient],
+) -> None:
+    """A client can send its own X-Forwarded-For; the proxy then adds a second header line.
+    Reading only the first line would let the spoofed value pick the bucket. The lines are joined
+    in order, so the proxy's entry is still the rightmost one."""
+    client = make_edge_client(
+        peer=PROXY,
+        rate_limit_create_per_hour=1,
+        trusted_proxies=frozenset({ip_network(PROXY)}),
+    )
+    spoofed_then_real = [("X-Forwarded-For", "1.2.3.4"), ("X-Forwarded-For", "203.0.113.7")]
+
+    def create(headers: list[tuple[str, str]]) -> int:
+        response: Response = client.post("/api/sessions", headers=headers)
+        return response.status_code
+
+    assert create(spoofed_then_real) == 201  # uses up 203.0.113.7's only token
+    assert create(spoofed_then_real) == 429
+    assert create([("X-Forwarded-For", "1.2.3.4")]) == 201  # 1.2.3.4's bucket was never used
 
 
 def test_rate_limited_is_documented_in_openapi(make_edge_client: Callable[..., TestClient]) -> None:

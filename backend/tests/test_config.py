@@ -1,4 +1,4 @@
-from ipaddress import ip_address
+from ipaddress import ip_network
 
 import pytest
 
@@ -140,21 +140,29 @@ def test_http_edge_limit_defaults_match_the_spec() -> None:
     assert settings.trusted_proxies == frozenset()
 
 
-def test_trusted_proxies_are_a_comma_separated_list_of_addresses() -> None:
-    settings = Settings.from_env({**VALID_ENV, "TRUSTED_PROXIES": "10.0.0.1, fd00::1"})
+def test_trusted_proxies_are_a_comma_separated_list_of_addresses_and_networks() -> None:
+    """Docker gives the proxy container an address that can change, so networks are accepted.
+    A single address is a network of one (/32 or /128)."""
+    settings = Settings.from_env(
+        {**VALID_ENV, "TRUSTED_PROXIES": "10.0.0.1, 172.18.0.0/16, fd00::1"}
+    )
 
-    assert settings.trusted_proxies == frozenset({ip_address("10.0.0.1"), ip_address("fd00::1")})
+    assert settings.trusted_proxies == frozenset(
+        {ip_network("10.0.0.1/32"), ip_network("172.18.0.0/16"), ip_network("fd00::1/128")}
+    )
 
 
 @pytest.mark.parametrize(
     "value",
     [
         pytest.param("not-an-ip", id="not-an-address"),
-        pytest.param("10.0.0.0/8", id="network-not-address"),
+        pytest.param("10.0.0.1/8", id="host-bits-set"),
+        pytest.param("10.0.0.0/33", id="bad-prefix"),
     ],
 )
 def test_invalid_trusted_proxies_fail_fast(value: str) -> None:
-    """A typo here would silently trust nobody, or the wrong host, in production."""
+    """A typo here would silently trust nobody, or the wrong hosts, in production. 10.0.0.1/8 is
+    ambiguous (one host or a whole /8?), so it is refused rather than guessed."""
     with pytest.raises(ValueError):
         Settings.from_env({**VALID_ENV, "TRUSTED_PROXIES": value})
 
@@ -165,3 +173,22 @@ def test_invalid_trusted_proxies_fail_fast(value: str) -> None:
 def test_http_edge_limits_must_be_positive(name: str) -> None:
     with pytest.raises(ValueError):
         Settings.from_env({**VALID_ENV, name: "0"})
+
+
+def test_the_body_limit_must_fit_the_longest_allowed_sql() -> None:
+    """The body limit must never refuse SQL that the SQL length limit allows. Worst case, JSON
+    escapes every character as a surrogate pair (\\ud83d\\ude00: 12 bytes), and the body also
+    holds {"sql": ""}, so MAX_BODY_BYTES >= 12 * MAX_SQL_CHARS + 64. A mismatch fails at startup
+    instead of as a mysterious 413 in production."""
+    assert Settings.from_env(VALID_ENV)  # the defaults fit: 262144 >= 12 * 20000 + 64
+
+    with pytest.raises(ValueError):
+        Settings.from_env({**VALID_ENV, "MAX_SQL_CHARS": "30000"})
+
+
+def test_the_body_and_sql_limit_coupling_is_inclusive() -> None:
+    fits = {**VALID_ENV, "MAX_SQL_CHARS": "1000", "MAX_BODY_BYTES": str(12 * 1000 + 64)}
+    assert Settings.from_env(fits).max_body_bytes == 12_064
+
+    with pytest.raises(ValueError):
+        Settings.from_env({**fits, "MAX_BODY_BYTES": str(12 * 1000 + 63)})
