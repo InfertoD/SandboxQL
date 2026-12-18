@@ -191,6 +191,19 @@ def test_a_proxy_inside_a_trusted_network_is_trusted() -> None:
     assert client_ip("172.19.0.5", forwarded, frozenset({PROXY_NETWORK})) == "172.19.0.5"
 
 
+def test_an_ipv4_mapped_proxy_address_is_still_the_trusted_proxy() -> None:
+    """If uvicorn listens on "::", an IPv4 proxy connects as ::ffff:10.0.0.1, which Python does
+    not consider part of 10.0.0.1/32. Treating it as untrusted would put every visitor in the
+    proxy's one bucket: 10 sessions per hour for the whole site."""
+    assert client_ip("::ffff:10.0.0.1", "203.0.113.7", frozenset({PROXY})) == "203.0.113.7"
+
+
+def test_ipv4_mapped_proxies_in_forwarded_for_are_skipped() -> None:
+    forwarded = "203.0.113.7, ::ffff:10.0.0.2"
+
+    assert client_ip("10.0.0.1", forwarded, frozenset({PROXY, SECOND_PROXY})) == "203.0.113.7"
+
+
 def test_the_rightmost_untrusted_entry_is_the_client() -> None:
     """The client controls everything to the left of what our proxy appended, so a spoofed
     leftmost entry must not be used."""
