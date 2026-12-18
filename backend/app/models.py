@@ -148,4 +148,7 @@ class ExecuteResponse(BaseModel):
     committed: bool
     # Named `schema` in JSON; that name is taken by a BaseModel method in Python.
     schema_tree: SchemaTree | None = Field(default=None, alias="schema")
+    # True when committed statements changed the structure but the tree could not be loaded:
+    # `schema` is then null and the client must call GET /schema.
+    schema_stale: bool = False
     duration_ms: float

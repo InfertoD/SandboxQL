@@ -25,8 +25,9 @@ def test_successful_run_returns_the_documented_shape(client: TestClient, url: st
 
     assert response.status_code == 200
     body = response.json()
-    assert set(body) == {"results", "error", "committed", "schema", "duration_ms"}
+    assert set(body) == {"results", "error", "committed", "schema", "schema_stale", "duration_ms"}
     assert (body["committed"], body["error"], body["schema"]) == (True, None, None)
+    assert body["schema_stale"] is False
     (result,) = body["results"]
     assert result.pop("duration_ms") >= 0
     assert result == {

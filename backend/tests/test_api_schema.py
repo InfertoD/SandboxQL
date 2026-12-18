@@ -14,9 +14,7 @@ User decisions (2026-12-18):
   GET /schema. In every other case it is false.
 """
 
-import inspect
 import logging
-import re
 from collections.abc import Callable
 from typing import Any, NoReturn
 from uuid import UUID, uuid4
@@ -290,21 +288,15 @@ SCHEMA_EFFECT: dict[type[ast.Node], str] = {
 }
 
 
-def allowlisted_statement_types() -> set[type[ast.Node]]:
-    """Every node type validation.py lets through: the SIMPLE_STATEMENTS table, plus the types
-    `_allowed_label` matches one by one (`case ast.X():`)."""
-    matched = re.findall(r"case ast\.(\w+)\(", inspect.getsource(validation._allowed_label))
-    return set(validation.SIMPLE_STATEMENTS) | {getattr(ast, name) for name in matched}
-
-
 def statement_type(sql: str) -> type[ast.Node]:
     return type(parse_sql(sql)[0].stmt)
 
 
 def test_every_allowed_statement_type_is_classified() -> None:
     """Allowing a new statement type must force a decision on whether it refreshes the tree, and a
-    test for it. Fails when the allowlist and SCHEMA_EFFECT disagree."""
-    assert set(SCHEMA_EFFECT) == allowlisted_statement_types()
+    test for it. ALLOWED_STATEMENT_TYPES is the gate `_allowed_label` checks first, so nothing can
+    be allowed without being in it. Fails when the allowlist and SCHEMA_EFFECT disagree."""
+    assert set(SCHEMA_EFFECT) == validation.ALLOWED_STATEMENT_TYPES
 
 
 def test_every_classified_type_has_examples_on_the_right_side() -> None:

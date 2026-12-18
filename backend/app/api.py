@@ -10,10 +10,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
-from app import executor, sessions
+from app import executor, introspection, sessions
 from app.config import Settings
 from app.db import AdminPool
 from app.executor import RunLimiter
+from app.introspection import SchemaBusy
 from app.models import (
     ApiError,
     ExecuteRequest,
@@ -48,6 +49,7 @@ AppSettings = Annotated[Settings, Depends(get_settings)]
 Limiter = Annotated[RunLimiter, Depends(get_limiter)]
 
 NOT_FOUND: dict[int | str, dict[str, Any]] = {404: {"model": ApiError}}
+BUSY: dict[int | str, dict[str, Any]] = {503: {"model": ApiError}}
 
 
 def session_info(session: Session) -> SessionInfo:
@@ -78,12 +80,19 @@ async def delete_session(session_id: UUID, pool: Pool, settings: AppSettings) ->
     await sessions.drop_session(pool, session_id, settings)
 
 
-@router.post("/sessions/{session_id}/reset", responses=NOT_FOUND)
+@router.post("/sessions/{session_id}/reset", responses={**NOT_FOUND, **BUSY})
 async def reset_session(
     session_id: UUID, pool: Pool, settings: AppSettings, limiter: Limiter
 ) -> SchemaTree:
-    await executor.reset_sandbox(pool, settings, limiter, session_id)
-    return SchemaTree(tables=[])  # a reset sandbox is always empty
+    return await executor.reset_sandbox(pool, settings, limiter, session_id)
+
+
+@router.get("/sessions/{session_id}/schema", responses={**NOT_FOUND, **BUSY})
+async def get_schema(session_id: UUID, pool: Pool, settings: AppSettings) -> SchemaTree:
+    """Read-only: does not extend the session. An expired session's schema exists until the
+    reaper's next tick, so the session is checked first."""
+    await sessions.get_session(pool, session_id)
+    return await introspection.load_schema(pool, settings, session_id)
 
 
 @router.post("/sessions/{session_id}/execute", responses={**NOT_FOUND, 413: {"model": ApiError}})
@@ -124,6 +133,15 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(SessionLimitReached)
     async def capacity_reached(_: Request, __: Exception) -> JSONResponse:
         return error(503, "capacity_reached", "Too many active sandboxes. Try again later.")
+
+    @app.exception_handler(SchemaBusy)
+    async def schema_busy(_: Request, __: Exception) -> JSONResponse:
+        return error(
+            503,
+            "schema_busy",
+            "The schema is locked by a run in progress. Try again shortly.",
+            {"Retry-After": "1"},
+        )
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_: Request, __: Exception) -> JSONResponse:
