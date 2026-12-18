@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -12,6 +13,7 @@ from app.bodylimit import BodyLimit
 from app.config import Settings
 from app.db import create_admin_pool
 from app.executor import RunLimiter
+from app.ratelimit import RateLimiter, Rule
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -25,6 +27,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.pool = pool
         app.state.limiter = RunLimiter(settings.max_concurrent_runs)
         app.state.introspection_permits = asyncio.Semaphore(settings.max_concurrent_introspections)
+        app.state.rate_limiter = RateLimiter(
+            {
+                "create_session": Rule(settings.rate_limit_create_per_hour, 3600),
+                "execute": Rule(settings.rate_limit_execute_per_minute, 60),
+            },
+            time.monotonic,
+        )
         reaper = asyncio.create_task(sessions.run_reaper(pool, settings))
         try:
             yield

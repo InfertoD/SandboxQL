@@ -2,13 +2,15 @@
 
 import asyncio
 import logging
-from collections.abc import Mapping
+import math
+from collections.abc import Callable, Coroutine, Mapping
 from typing import Annotated, Any, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from starlette.exceptions import HTTPException
 
 from app import executor, introspection, sessions
@@ -24,13 +26,50 @@ from app.models import (
     SchemaTree,
     SessionInfo,
 )
+from app.ratelimit import RateLimiter, client_ip, rate_key
 from app.sessions import Session, SessionLimitReached, SessionNotFound
 
 logger = logging.getLogger(__name__)
 
+# Route name -> rate-limit bucket (SPEC.md §7). Only these routes are limited.
+RATE_LIMITED_ROUTES = {"create_session": "create_session", "execute": "execute"}
+
+
+class RateLimitedRoute(APIRoute):
+    """Checks the rate limit before FastAPI reads the body or the route looks up the session, so
+    malformed requests and made-up session IDs cost a token too. A plain dependency would run
+    only after the JSON body is parsed."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+        bucket = RATE_LIMITED_ROUTES.get(self.name)
+        if bucket is None:
+            return handler
+
+        async def limited_handler(request: Request) -> Response:
+            limiter = cast(RateLimiter, request.app.state.rate_limiter)
+            settings = cast(Settings, request.app.state.settings)
+            peer = request.client.host if request.client else None
+            # Every header line, in order: a client's own line must not hide the proxy's.
+            forwarded = ", ".join(request.headers.getlist("x-forwarded-for"))
+            key = rate_key(client_ip(peer, forwarded, settings.trusted_proxies))
+            wait = limiter.hit(key, bucket)
+            if wait > 0:
+                raise HTTPException(
+                    429,
+                    "Too many requests. Try again later.",
+                    headers={"Retry-After": str(max(1, math.ceil(wait)))},
+                )
+            return await handler(request)
+
+        return limited_handler
+
+
 # Every route documents 422 as ApiError (not FastAPI's default HTTPValidationError), since
 # register_error_handlers() reshapes validation errors.
-router = APIRouter(prefix="/api", responses={422: {"model": ApiError}})
+router = APIRouter(
+    prefix="/api", responses={422: {"model": ApiError}}, route_class=RateLimitedRoute
+)
 
 
 def get_pool(request: Request) -> AdminPool:
@@ -56,6 +95,7 @@ IntrospectionPermits = Annotated[asyncio.Semaphore, Depends(get_introspection_pe
 
 NOT_FOUND: dict[int | str, dict[str, Any]] = {404: {"model": ApiError}}
 BUSY: dict[int | str, dict[str, Any]] = {503: {"model": ApiError}}
+RATE_LIMITED: dict[int | str, dict[str, Any]] = {429: {"model": ApiError}}
 
 
 def session_info(session: Session) -> SessionInfo:
@@ -71,7 +111,7 @@ async def health(pool: Pool) -> HealthResponse:
     return HealthResponse(status="ok")
 
 
-@router.post("/sessions", status_code=201, responses={503: {"model": ApiError}})
+@router.post("/sessions", status_code=201, responses={**BUSY, **RATE_LIMITED})
 async def create_session(pool: Pool, settings: AppSettings) -> SessionInfo:
     return session_info(await sessions.create_session(pool, settings))
 
@@ -108,7 +148,10 @@ async def get_schema(
     return await introspection.load_schema(pool, settings, session_id, permits, wait=False)
 
 
-@router.post("/sessions/{session_id}/execute", responses={**NOT_FOUND, 413: {"model": ApiError}})
+@router.post(
+    "/sessions/{session_id}/execute",
+    responses={**NOT_FOUND, 413: {"model": ApiError}, **RATE_LIMITED},
+)
 async def execute(
     session_id: UUID,
     body: ExecuteRequest,
