@@ -208,7 +208,7 @@ SandboxQL/
 2. Reject request bodies that are too large with 413, before parsing.
 3. `test_security.py`: implement **every** scenario in SPEC §6.5. Some of them must bypass the validator (by calling the runner connection directly) to prove that the DB-level privileges hold on their own.
 4. `test_limits.py`: one test per row of SPEC §7.
-5. Check the logs: no SQL text and no IPs are logged; only session ID, duration and outcome.
+5. Check the logs: no SQL text and no IPs are logged; logs hold the outcome and duration only, never the session ID (it is a credential, PROGRESS §7). The app silences uvicorn's access log.
 
 **Done when:** the escape and limit suites pass, and a manual `pg_stat_activity` check after a run shows no leaked connections.
 

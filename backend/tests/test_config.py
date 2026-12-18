@@ -1,3 +1,5 @@
+from ipaddress import ip_network
+
 import pytest
 
 from app.config import Settings
@@ -125,3 +127,71 @@ def test_max_concurrent_introspections_must_be_at_least_one() -> None:
     """With 0, GET /schema could never succeed and every refresh after DDL would hang."""
     with pytest.raises(ValueError):
         Settings.from_env({**VALID_ENV, "MAX_CONCURRENT_INTROSPECTIONS": "0"})
+
+
+def test_http_edge_limit_defaults_match_the_spec() -> None:
+    """SPEC §7: 10 sessions per hour and 30 runs per minute per IP. The body limit must fit the
+    longest allowed SQL even when every character is JSON-escaped (test_api_limits.py)."""
+    settings = Settings.from_env(VALID_ENV)
+
+    assert settings.rate_limit_create_per_hour == 10
+    assert settings.rate_limit_execute_per_minute == 30
+    assert settings.max_body_bytes == 256 * 1024
+    assert settings.trusted_proxies == frozenset()
+
+
+def test_trusted_proxies_are_a_comma_separated_list_of_addresses_and_networks() -> None:
+    """Docker gives the proxy container an address that can change, so networks are accepted.
+    A single address is a network of one (/32 or /128)."""
+    settings = Settings.from_env(
+        {**VALID_ENV, "TRUSTED_PROXIES": "10.0.0.1, 172.18.0.0/16, fd00::1"}
+    )
+
+    assert settings.trusted_proxies == frozenset(
+        {ip_network("10.0.0.1/32"), ip_network("172.18.0.0/16"), ip_network("fd00::1/128")}
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("not-an-ip", id="not-an-address"),
+        pytest.param("10.0.0.1/8", id="host-bits-set"),
+        pytest.param("10.0.0.0/33", id="bad-prefix"),
+        pytest.param("0.0.0.0/0", id="trust-every-ipv4"),
+        pytest.param("10.0.0.1, ::/0", id="trust-every-ipv6"),
+    ],
+)
+def test_invalid_trusted_proxies_fail_fast(value: str) -> None:
+    """A typo here would silently trust nobody, or the wrong hosts, in production. 10.0.0.1/8 is
+    ambiguous (one host or a whole /8?), so it is refused rather than guessed. Trusting every
+    address would turn X-Forwarded-For spoofing back on."""
+    with pytest.raises(ValueError):
+        Settings.from_env({**VALID_ENV, "TRUSTED_PROXIES": value})
+
+
+@pytest.mark.parametrize(
+    "name", ["RATE_LIMIT_CREATE_PER_HOUR", "RATE_LIMIT_EXECUTE_PER_MINUTE", "MAX_BODY_BYTES"]
+)
+def test_http_edge_limits_must_be_positive(name: str) -> None:
+    with pytest.raises(ValueError):
+        Settings.from_env({**VALID_ENV, name: "0"})
+
+
+def test_the_body_limit_must_fit_the_longest_allowed_sql() -> None:
+    """The body limit must never refuse SQL that the SQL length limit allows. Worst case, JSON
+    escapes every character as a surrogate pair (\\ud83d\\ude00: 12 bytes), and the body also
+    holds {"sql": ""}, so MAX_BODY_BYTES >= 12 * MAX_SQL_CHARS + 64. A mismatch fails at startup
+    instead of as a mysterious 413 in production."""
+    assert Settings.from_env(VALID_ENV)  # the defaults fit: 262144 >= 12 * 20000 + 64
+
+    with pytest.raises(ValueError):
+        Settings.from_env({**VALID_ENV, "MAX_SQL_CHARS": "30000"})
+
+
+def test_the_body_and_sql_limit_coupling_is_inclusive() -> None:
+    fits = {**VALID_ENV, "MAX_SQL_CHARS": "1000", "MAX_BODY_BYTES": str(12 * 1000 + 64)}
+    assert Settings.from_env(fits).max_body_bytes == 12_064
+
+    with pytest.raises(ValueError):
+        Settings.from_env({**fits, "MAX_BODY_BYTES": str(12 * 1000 + 63)})

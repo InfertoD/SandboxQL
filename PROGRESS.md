@@ -97,17 +97,27 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
     - `/reset` no longer fails after the reset happened (empty-tree fallback, see §7); the route no longer documents 503 in OpenAPI.
     - Cleanups: `load_schema` retry restructured (`_read_with_retry`, no `AssertionError`); comment on why `bool(...)` in `validation._changes_schema` is needed (mypy no-any-return).
   - Tests: 480 in total, all passing with a plain `pytest` (`test_introspection.py` 30 items, `test_api_schema.py` 58 items, 2 new in `test_config.py`). `ruff check`, `ruff format --check`, `mypy --strict` clean. The 28 lock/reset/semaphore tests passed 20 of 20 consecutive runs.
+- **Phase 5 part 1: HTTP hardening** (`PLAN.md` P5 steps 1, 2, 5; branch `feature/http-hardening`, **not merged**, awaiting the user's re-review; 550 tests pass; tests `42801e7` and earlier, then `82e9b94`, `6ec9ceb`, `7deb7f8`, `8b56f7f`, `0fdbad7`; review fixes `21cb95c`, `8651afe` tests, `145fb41`, `8df3bfe`, `ca08450`)
+  - `ratelimit.py` (`82e9b94`): `RateLimiter`/`Rule` token bucket per (rate key, bucket); `client_ip`, `rate_key`; `MAX_BUCKETS`, `PRUNE_INTERVAL_SECONDS`.
+  - Review fixes: per-/48 aggregate for IPv6 (`145fb41`, tests `21cb95c`/`8651afe`), cap-prune backoff (`8df3bfe`), `@rate_limited` marker on endpoints (`ca08450`, OpenAPI byte-identical).
+  - `config.py` (`6ec9ceb`): `RATE_LIMIT_CREATE_PER_HOUR` 10, `RATE_LIMIT_EXECUTE_PER_MINUTE` 30, `MAX_BODY_BYTES` 256 KiB (validator `>= 12 * max_sql_chars + 64`), `TRUSTED_PROXIES` (CIDR networks or addresses, default none, `0.0.0.0/0` and `::/0` refused).
+  - `bodylimit.py` (`7deb7f8`): `BodyLimit` ASGI middleware, 413 `payload_too_large` before parsing.
+  - `api.py` (`8b56f7f`): `RateLimitedRoute` on the create and execute routes (marked with `@rate_limited`); 429 `rate_limited` with `Retry-After`, documented in OpenAPI.
+  - `executor.py`, `main.py` (`0fdbad7`): run log line and `configure_logging()`.
+  - SPEC §5.1/§7/§10 and PLAN P5 step 5 synced (user-approved for this task).
 
 ## 3. Current Development Status
 
-- **State:** `main` is stable with Phases 0-4 (plus review fixes and SPEC/PLAN syncs). Phase 4 was merged with `d18e84c`. Local `main` is **ahead of `origin/main` and not pushed** (no push without the user's permission).
-- **Branch:** `main`. The local branch `feature/schema-introspection` was deleted after the merge.
-- **Last completed task:** merged Phase 4 (schema introspection) into `main`, after recording the code review notes as known issues (§5).
-- **Stability:** on `main`, a plain `pytest` gives 480 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean.
+- **State:** `main` is stable with Phases 0-4 (at `8d36324`, pushed to `origin/main`). Phase 5 part 1 (HTTP hardening) is implemented and verified on `feature/http-hardening` but **not merged**.
+- **Branch:** `feature/http-hardening` (from `main` at `8d36324`), head `ca08450` plus the uncommitted doc updates (SPEC §5.1/§7/§10, PLAN P5 step 5, this file).
+- **Last completed task:** implemented Phase 5 part 1.
+- **Stability:** on the branch a plain `pytest` gives 550 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean (31 source files). The rate-limit, limits and logging tests (58) passed 20 of 20 consecutive runs. A real `uvicorn app.main:create_app --factory` run printed the run line, no access-log lines and no session ID, and answered 413 to a 300 KB body.
 
 ## 4. Current Task
 
-No active task: the project is waiting for the next task (Phase 5, see §6).
+**Waiting for the user's re-review of `feature/http-hardening`** (Phase 5 part 1; review fixes `145fb41`, `8df3bfe`, `ca08450` done, 550 tests pass). After approval: merge into `main` with `--no-ff`, re-run the tests on `main`, update this file. No push without permission.
+
+Files involved: `backend/app/ratelimit.py`, `bodylimit.py`, `config.py`, `api.py`, `main.py`, `executor.py`; tests `test_ratelimit.py`, `test_api_limits.py`, `test_logging.py`, `test_config.py`; `tests/conftest.py` (`make_client(peer=)`).
 
 ## 5. Known Issues & Limitations
 
@@ -116,12 +126,13 @@ No active task: the project is waiting for the next task (Phase 5, see §6).
   - lint: `docker compose --profile test run --rm backend-test sh -c "ruff check . && ruff format --check . && mypy"`
   - frontend: `docker compose run --rm --no-deps --build frontend sh -c "npm run typecheck && npm run build"`
   - lockfiles: generate them with the containers too. `uv lock` runs in `ghcr.io/astral-sh/uv:python3.12-bookworm-slim`, and npm in `node:24-alpine`. Pass `-u $(id -u):$(id -g)` so the files are owned by the user.
+- **Rate limiting is per process** (single uvicorn worker, as decided) and in memory: lost on restart.
+- **Rate-limit bucket cap (`MAX_BUCKETS` = 50 000, SPEC §10):** the per-/48 aggregate stops one IPv6 /48 from filling it; filling it now needs a botnet of more than 50 000 IPv4 addresses or /48s. New keys are then refused (never evict) and cap pruning backs off 1 s. Measured before the fix: one /48 filled the cap in 0.05 s CPU and an honest visitor was refused 360 s; at the cap every new key scanned all buckets (17.7 ms, ~56 req/s saturated the loop). After, default settings: 60 000 /64s from one /48 gave 40 allowed, `len(rate)` 41, a fresh IPv4 visitor still allowed; with 50 000 IPv4 keys filling the cap, the first new key 11.7 ms (the one cap prune), the other 199 new keys 0.007 ms each on average (0.065 ms mean over all 200).
 - **Starlette deprecation warning.** Starlette warns that `httpx` with `TestClient` is deprecated in favour of `httpx2`. That package is not approved (`SPEC.md` §9), so we keep `httpx`. Ask the user before switching.
 - **`db-test` keeps running after `docker compose run`.** Stop it with `make test-down` or `docker compose --profile test down`. Its data is in tmpfs, so a restart gives a fresh database.
 - **Init script runs only on an empty data directory.** If `db/init/01-init.sh` changes, reset the dev database with `docker compose down -v`, which deletes the dev data.
 - **The dev database lacks ALL init changes since 2026-12-14**, including the large-object and advisory-lock revokes and the new revokes. Until the user runs `docker compose down -v` (deletes dev data), a sandbox there can still loosen its limits with `UPDATE pg_settings`. `db-test` is on tmpfs, so `docker compose --profile test down` is enough there.
 - **Sessions created in a dev database under the old naming** (`hex` names): the first reaper tick after the backend starts treats their role and schema as orphans and drops them, so their data is lost. Their rows remain until they expire (at most 4 h after creation); until then `execute` and `reset` return 500 for them, while `DELETE` works. `down -v` avoids this. Changing `SERVER_SECRET` has the same effect on all sessions.
-- **uvicorn's access log still prints request paths**, which contain session IDs. Decide in Phase 9 (e.g. `--no-access-log`). Nothing in a sandbox can read it.
 - **Disk used by tables dropped within the same run is invisible to the quota until the run ends:** repeated CREATE/INSERT/DROP TABLE in one run can use more disk for a moment than the quota allows (measured: three 8 MB rounds took the database from 7 to 34 MB). A single statement can also write for up to its 2 s timeout. Phase 5.
 - **A session role can still change its own password** (`ALTER ROLE CURRENT_USER PASSWORD 'x'`), which would lock that session out of its own role. PostgreSQL gives a non-superuser setup no way to forbid it. The Phase 2 validator covers it: `AlterRoleStmt` is not on the allowlist. Other self-set role settings (e.g. `work_mem`) also persist until the next reset; runner startup options pin only the four limits.
 - **Concurrent drops of the same sandbox can race.** This happens if the reaper and `DELETE /api/sessions/{id}` hit the same sandbox at the same moment. The loser can fail on `DROP OWNED BY` for a role that no longer exists: the reaper logs it, while the API would return a 500. It's rare and nothing leaks, since the next reaper tick cleans up. Fix it in Phase 5 hardening, for example by locking the session row (`SELECT … FOR UPDATE`) in `_drop_sandbox`. Not with an advisory lock: the advisory lock functions are revoked from `PUBLIC`, including `sandbox_admin`.
@@ -141,10 +152,16 @@ No active task: the project is waiting for the next task (Phase 5, see §6).
 
 ## 6. Next Steps
 
-1. **Phase 5: hardening, limits and the escape suite** (`PLAN.md` P5), on a new branch from `main`. Besides the plan's tasks, it must include:
-   - limiting PostgreSQL log growth from large error messages (see §5): **this blocks the public demo**;
-   - the Phase 4 review notes in §5 (non-hanging busy test, upper bound for `MAX_CONCURRENT_INTROSPECTIONS`, broader `/reset` fallback, fixture semaphore from settings);
-   - the other Phase 5 items in §5 (quota during drop/recreate, memory and response size, whole-run time limit, concurrent drop race).
+1. **Phase 5: hardening, limits and the escape suite** (`PLAN.md` P5), split into three independent branches, each from the latest local `main`:
+   1. `feature/http-hardening` (**implemented, awaiting review, see §2 and §4**): rate limiting (P5 step 1), body size limit before parsing (step 2), log hygiene (step 5).
+   2. Database hardening (later branch):
+      - limiting PostgreSQL log growth from large error messages (see §5): **this blocks the public demo**;
+      - PostgreSQL's own log also holds SQL text: the default `log_min_error_statement = error` writes each failing statement. Turn it off (or raise it) for the sandbox database, together with the log-growth fix;
+      - quota during drop/recreate in one run, concurrent drop race, whole-run time limit, memory and response size (all in §5).
+   3. Acceptance suites (later branch):
+      - `test_security.py`: every SPEC §6.5 scenario, some bypassing the validator;
+      - `test_limits.py`: one test per SPEC §7 row;
+      - the Phase 4 review notes in §5 (non-hanging busy test, upper bound for `MAX_CONCURRENT_INTROSPECTIONS`, broader `/reset` fallback, fixture semaphore from settings).
 2. Then Phases 6 -> 9 (frontend, CI, deployment).
 
 ## 7. Important Technical Decisions
@@ -196,6 +213,13 @@ No active task: the project is waiting for the next task (Phase 5, see §6).
   - **Concurrency limit (`MAX_CONCURRENT_INTROSPECTIONS`, default 3, >= 1):** one `asyncio.Semaphore` per app (`app.state.introspection_permits`, dependency `get_introspection_permits`), no module state. Reason: every read holds an admin pool connection (max 10) for up to 1 s on a locked sandbox; parallel `GET /schema` on a sandbox locked by a ~100 s run could fill the pool and stall `/execute`, `/reset` and session creation. `load_schema` takes the permit itself, so no caller can forget it. `wait=False` (`GET /schema`): raises `SchemaBusy` at once if `permits.locked()`, without touching the pool (race-free: nothing awaits between the check and `async with permits`). `wait=True` (post-commit refresh in `run_sql`, and `reset_sandbox`): they already hold the sandbox's run slot and their result matters. `run_sql` and `reset_sandbox` take an `introspection_permits` argument; the test `Sandbox` helper carries one.
   - **`/reset` fallback:** if `load_schema` raises `SchemaBusy` after the reset, `reset_sandbox` returns `SchemaTree(tables=[])` and logs a warning (no session ID). The sandbox really is empty, and a 503 would suggest the reset failed. The route does not document 503.
   - **Monkeypatching:** the API and executor call `introspection.load_schema` through the module attribute; a `from … import` would break the tests' monkeypatch.
+- **HTTP hardening (Phase 5 part 1):**
+  - Limiter: token bucket per (rate key, bucket); refused hits take nothing; `PRUNE_INTERVAL_SECONDS = 300` drops full buckets. `MAX_BUCKETS` (50 000) is read at each hit; at the cap it prunes at once, then refuses new keys, never evicts. After a cap prune that leaves the limiter full, `CAP_PRUNE_BACKOFF_SECONDS = 1.0` must pass before the next cap prune; meanwhile new keys are refused in O(1) (the 300 s regular prune is unchanged).
+  - API: `RateLimiter.hit(key, bucket, *, aggregate=None)`; `aggregate_key(ip)` gives the /48 for IPv6, None for IPv4 (also mapped) and non-IP keys. The aggregate bucket has `IPV6_48_CAPACITY_FACTOR = 4` times the rule capacity over the same period. All or nothing: allowed only if every bucket has a token, then each loses one; a refusal takes no token and creates no bucket; the wait is the longest. Each bucket keeps its own capacity and refill rate; aggregate buckets count toward `MAX_BUCKETS`. The keyword keeps single-key calls unchanged.
+  - `client_ip` trusts `X-Forwarded-For` only from a peer in `TRUSTED_PROXIES`: all header lines joined in order, rightmost untrusted entry, IPv4-mapped compared as IPv4, an unreadable entry stops the walk (falls back to the peer), a non-IP peer is used as is, no peer gives `"unknown"`. `rate_key`: IPv4 per address, IPv6 per /64. The proxy must send bare IPs in `X-Forwarded-For` (no port, no brackets), else the entry is unreadable and every visitor falls back to the proxy's bucket.
+  - `RateLimitedRoute` (APIRoute subclass) checks the limit before body parsing and session lookup, only for endpoints marked `@rate_limited("create_session")` / `@rate_limited("execute")`, looked up per request (replaces the name-keyed `RATE_LIMITED_ROUTES`) (a `Depends` would run after body parsing). `Retry-After = max(1, ceil(wait))`.
+  - `BodyLimit` is pure ASGI, added last (outermost), so 413 wins over 429. Over `Content-Length`: 413 without reading. Otherwise bytes are counted in a wrapped `receive` and Starlette's `HTTPException(413)` is raised (a custom exception becomes a 400 in FastAPI's body parser).
+  - Logging: `configure_logging()` in `create_app` sets the `app` logger to INFO with one stderr handler (propagation kept) and disables `uvicorn.access`. Run line: `run finished outcome=<committed|rolled_back|rejected|empty> duration_ms=<n>` at the end of `executor.run_sql` (rejected = refused by validation before the database). Never SQL, IP or session ID (the ID is a credential). A run that raises (e.g. session not found) logs no run line.
 - **Type safety:** TypeScript types are generated from FastAPI's OpenAPI schema with `openapi-typescript` and never written by hand.
 - **Sessions in code:**
   - the `Session` dataclass is loaded with psycopg's `class_row`;
@@ -212,6 +236,6 @@ No active task: the project is waiting for the next task (Phase 5, see §6).
 - **Config:** a frozen Pydantic `Settings.from_env()`; `pydantic-settings` is not used. The admin pool runs in autocommit mode; multi-step operations use `conn.transaction()`.
 - **Python environment:** the venv lives in `/opt/venv` inside the image, so bind-mounting `./backend` does not hide it.
 - **Frontend:** hand-scaffolded, without the Vite template, which would bring in ESLint. Quality checks are `tsc --noEmit` in strict mode and `vite build`.
-- **Public demo:** runs as a single uvicorn worker with in-memory rate limiting. Client IPs are never stored or logged.
+- **Public demo:** runs as a single uvicorn worker with in-memory rate limiting. Client IPs are never stored or logged (in-memory buckets only).
 - **Dependencies:** only those listed in `SPEC.md` §9. Anything new needs explicit approval.
 - **Git:** follow `CLAUDE.md`. Use feature branches, `type(scope): description` commit messages, and `--no-ff` merges into local `main`. **Never push without explicit permission.**

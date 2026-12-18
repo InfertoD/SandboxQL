@@ -130,14 +130,25 @@ async def run_sql(
                     )
                     schema_stale = schema_tree is None
 
+    duration_ms = _elapsed_ms(started)
+    # Outcome and duration only: never the SQL, the session ID or anything about the client.
+    logger.info(
+        "run finished outcome=%s duration_ms=%.0f", _outcome(statements, error), duration_ms
+    )
     return ExecuteResponse(
         results=results,
         error=error,
         committed=bool(statements) and error is None,
         schema=schema_tree,
         schema_stale=schema_stale,
-        duration_ms=_elapsed_ms(started),
+        duration_ms=duration_ms,
     )
+
+
+def _outcome(statements: list[Statement], error: SqlError | None) -> str:
+    if not statements:
+        return "empty" if error is None else "rejected"  # rejected: refused before the database
+    return "committed" if error is None else "rolled_back"
 
 
 async def reset_sandbox(
