@@ -97,45 +97,27 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
     - `/reset` no longer fails after the reset happened (empty-tree fallback, see §7); the route no longer documents 503 in OpenAPI.
     - Cleanups: `load_schema` retry restructured (`_read_with_retry`, no `AssertionError`); comment on why `bool(...)` in `validation._changes_schema` is needed (mypy no-any-return).
   - Tests: 480 in total, all passing with a plain `pytest` (`test_introspection.py` 30 items, `test_api_schema.py` 58 items, 2 new in `test_config.py`). `ruff check`, `ruff format --check`, `mypy --strict` clean. The 28 lock/reset/semaphore tests passed 20 of 20 consecutive runs.
+- **Phase 5 part 1: HTTP hardening** (`PLAN.md` P5 steps 1, 2, 5; branch `feature/http-hardening`, **not merged**, awaiting the user's re-review; 550 tests pass; tests `42801e7` and earlier, then `82e9b94`, `6ec9ceb`, `7deb7f8`, `8b56f7f`, `0fdbad7`; review fixes `21cb95c`, `8651afe` tests, `145fb41`, `8df3bfe`, `ca08450`)
+  - `ratelimit.py` (`82e9b94`): `RateLimiter`/`Rule` token bucket per (rate key, bucket); `client_ip`, `rate_key`; `MAX_BUCKETS`, `PRUNE_INTERVAL_SECONDS`.
+  - Review fixes: per-/48 aggregate for IPv6 (`145fb41`, tests `21cb95c`/`8651afe`), cap-prune backoff (`8df3bfe`), `@rate_limited` marker on endpoints (`ca08450`, OpenAPI byte-identical).
+  - `config.py` (`6ec9ceb`): `RATE_LIMIT_CREATE_PER_HOUR` 10, `RATE_LIMIT_EXECUTE_PER_MINUTE` 30, `MAX_BODY_BYTES` 256 KiB (validator `>= 12 * max_sql_chars + 64`), `TRUSTED_PROXIES` (CIDR networks or addresses, default none, `0.0.0.0/0` and `::/0` refused).
+  - `bodylimit.py` (`7deb7f8`): `BodyLimit` ASGI middleware, 413 `payload_too_large` before parsing.
+  - `api.py` (`8b56f7f`): `RateLimitedRoute` on the create and execute routes (marked with `@rate_limited`); 429 `rate_limited` with `Retry-After`, documented in OpenAPI.
+  - `executor.py`, `main.py` (`0fdbad7`): run log line and `configure_logging()`.
+  - SPEC §5.1/§7/§10 and PLAN P5 step 5 synced (user-approved for this task).
 
 ## 3. Current Development Status
 
-- **State:** `main` is stable with Phases 0-4 (plus review fixes and SPEC/PLAN syncs). Phase 4 was merged with `d18e84c`; `main` was pushed to `origin/main` with the user's permission (both at `8d36324`). Phase 5 is under way on a feature branch.
-- **Branch:** `feature/http-hardening` (from `main` at `8d36324`), head `dacbf6b`. It is **intentionally red**: only failing tests, no implementation (TDD step 2).
-- **Last completed task:** merged Phase 4 (schema introspection) into `main` and pushed it. Then wrote the failing tests for Phase 5 part 1.
-- **Stability:** `main`: a plain `pytest` gives 480 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean. Branch: 480 existing tests still pass, 23 new tests fail for the right reason, and `test_ratelimit.py` fails at collection (module missing); ruff clean, mypy shows only the expected missing-module/missing-setting errors.
+- **State:** `main` is stable with Phases 0-4 (at `8d36324`, pushed to `origin/main`). Phase 5 part 1 (HTTP hardening) is implemented and verified on `feature/http-hardening` but **not merged**.
+- **Branch:** `feature/http-hardening` (from `main` at `8d36324`), head `ca08450` plus the uncommitted doc updates (SPEC §5.1/§7/§10, PLAN P5 step 5, this file).
+- **Last completed task:** implemented Phase 5 part 1.
+- **Stability:** on the branch a plain `pytest` gives 550 passed; `ruff check`, `ruff format --check` and `mypy --strict` clean (31 source files). The rate-limit, limits and logging tests (58) passed 20 of 20 consecutive runs. A real `uvicorn app.main:create_app --factory` run printed the run line, no access-log lines and no session ID, and answered 413 to a 300 KB body.
 
 ## 4. Current Task
 
-**Phase 5, part 1: HTTP hardening** (`PLAN.md` P5 steps 1, 2 and 5: rate limiting, body size limit before parsing, log hygiene). Branch `feature/http-hardening`. Phase 5 is split into three independent branches (see §6); nothing in Phase 5 is complete yet.
+**Waiting for the user's re-review of `feature/http-hardening`** (Phase 5 part 1; review fixes `145fb41`, `8df3bfe`, `ca08450` done, 550 tests pass). After approval: merge into `main` with `--no-ff`, re-run the tests on `main`, update this file. No push without permission.
 
-**Done (tests only, red; `dacbf6b`, `5af8c2c`, plus the review revision):**
-- `tests/test_ratelimit.py` (24 tests, unit, no DB):
-  - token bucket: `RateLimiter(rules, clock)`, `Rule(capacity, period_seconds)`, `.hit(key, bucket)` returns 0 or the seconds to wait; burst up to capacity, gradual refill, refused hits do not consume, no saving beyond capacity, separate keys and buckets, idle full buckets pruned at most every `PRUNE_INTERVAL_SECONDS`;
-  - bucket cap: module constant `MAX_BUCKETS` (at least 10 000, read at each hit so tests can lower it). At the cap a new key prunes at once; if still full the new key is **refused** (never evicts another client's bucket); existing keys keep working; `len()` never exceeds the cap;
-  - `client_ip(peer, forwarded_for, trusted_proxies)`: X-Forwarded-For only from a peer inside a trusted network, rightmost untrusted entry, proxies inside trusted networks skipped, fallback to the peer, a non-IP peer (`"testclient"`) used as is, no peer gives `"unknown"`;
-  - `rate_key(ip)`: IPv4 per address, IPv6 per /64 (`"2001:db8::/64"`), IPv4-mapped IPv6 counts as the IPv4 address, spellings normalised, also for IPv6 clients behind the proxy.
-- `tests/test_api_limits.py` (14 tests, HTTP, real DB): create 10/hour and execute 30/minute per client (tests use lower overrides); 429 `rate_limited` with `Retry-After`; a refused create reaches no database; the limit applies before body parsing (malformed JSON sent as `application/json`) and session lookup; separate limits; other routes never limited; spoofed X-Forwarded-For ignored; per-client limits behind a trusted proxy; **several X-Forwarded-For lines are joined in order** (a client's own line cannot pick the bucket); 429 in OpenAPI; body limit 413 `payload_too_large` before parsing, also chunked, inclusive, and the longest allowed SQL fits the default. Uses conftest's `make_client(peer=...)`.
-- `tests/test_logging.py` (4 tests): one INFO `outcome=<committed|rolled_back|rejected|empty> duration_ms=` line per run that reaches `caplog` **without test-side level changes**; no SQL text, client IP (IPv4, IPv6 or its /64), proxy IP or session ID in any server log record; after the app starts, `uvicorn.access` (set to INFO first, as uvicorn's default config leaves it) is disabled or above INFO; `create_app()` gives the `app` logger an INFO handler and a second call adds none.
-- `tests/test_config.py` (6 new tests): defaults, `TRUSTED_PROXIES` as addresses and networks, invalid entries (garbage, host bits set, bad prefix) fail fast, limits positive, and `MAX_BODY_BYTES >= 12 * MAX_SQL_CHARS + 64` (inclusive; `MAX_SQL_CHARS=30000` with the default body limit fails).
-- `tests/conftest.py`: `make_client` takes `peer=` (default `"testclient"`).
-- Red state: `pytest --continue-on-collection-errors`: 480 existing tests pass, 29 fail for the right reason, and `test_ratelimit.py` (24 tests) errors at collection (`app.ratelimit` missing). ruff clean; mypy: 8 expected errors (missing `app.ratelimit`; missing `rate_limit_*`, `max_body_bytes`, `trusted_proxies` settings).
-
-**Design decisions:**
-- Approved by the user: the four new settings and defaults (`RATE_LIMIT_CREATE_PER_HOUR` 10, `RATE_LIMIT_EXECUTE_PER_MINUTE` 30, `MAX_BODY_BYTES` 256 KiB on all routes, `TRUSTED_PROXIES` empty); limits only on create and execute, before body and session checks; `Retry-After` = seconds to the next token; run log line without session ID (follows §7, not PLAN P5 step 5).
-- User decision 2026-12-18: `TRUSTED_PROXIES` accepts CIDR networks (`frozenset[IPv4Network | IPv6Network]`); a single address means /32 or /128; host bits set (`10.0.0.1/8`) fail fast.
-- From the review: IPv6 clients bucketed per /64 (`rate_key`); `MAX_BUCKETS` refuses new keys rather than evicting; all X-Forwarded-For lines joined in order (`", ".join(request.headers.getlist(...))`); the app disables `uvicorn.access` and configures the `app` logger (INFO, one handler, still propagating); `Settings` rejects a body limit that cannot hold the longest allowed SQL.
-
-**Research notes for the implementation (researcher agent):**
-- Body limit: a pure ASGI middleware, outermost, so 413 wins over 429. Content-Length over the limit: answer 413 without reading the body. Otherwise count bytes in a wrapped `receive` and raise `starlette.exceptions.HTTPException(413)`; a custom exception becomes a 400 in FastAPI's body parser.
-- Rate limit: an `APIRoute` subclass that checks the limit before the handler (a plain `Depends` runs after JSON body parsing).
-- `PRUNE_INTERVAL_SECONDS` must lie between 20 and 1200 s for the prune test; `Retry-After = ceil(wait)`.
-- `TRUSTED_PROXIES`: `Annotated[frozenset[...], BeforeValidator(<split on commas>)]`, parse each entry with `ip_network(entry)` (strict).
-- No existing test comes near the default limits (at most 2 creates and 4 runs per client).
-
-**Remaining:** the user's approval of the revised tests, then implement (TDD step 5): `app/ratelimit.py`, `Settings` fields and validators, the body-size middleware, the rate-limit route class and OpenAPI docs, the run log line in `executor`, logging setup in `create_app`. Then the `documenter` agent. **SPEC §7 and PLAN P5 step 5 need user-approved edits after implementation.** Then review and a `--no-ff` merge.
-
-**Files involved:** `backend/app/ratelimit.py` (new), `config.py`, `api.py`, `main.py`, `executor.py`, `models.py` (if a 429/413 model is needed); tests `backend/tests/test_ratelimit.py`, `test_api_limits.py`, `test_logging.py`, `test_config.py`.
+Files involved: `backend/app/ratelimit.py`, `bodylimit.py`, `config.py`, `api.py`, `main.py`, `executor.py`; tests `test_ratelimit.py`, `test_api_limits.py`, `test_logging.py`, `test_config.py`; `tests/conftest.py` (`make_client(peer=)`).
 
 ## 5. Known Issues & Limitations
 
@@ -144,6 +126,8 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
   - lint: `docker compose --profile test run --rm backend-test sh -c "ruff check . && ruff format --check . && mypy"`
   - frontend: `docker compose run --rm --no-deps --build frontend sh -c "npm run typecheck && npm run build"`
   - lockfiles: generate them with the containers too. `uv lock` runs in `ghcr.io/astral-sh/uv:python3.12-bookworm-slim`, and npm in `node:24-alpine`. Pass `-u $(id -u):$(id -g)` so the files are owned by the user.
+- **Rate limiting is per process** (single uvicorn worker, as decided) and in memory: lost on restart.
+- **Rate-limit bucket cap (`MAX_BUCKETS` = 50 000, SPEC §10):** the per-/48 aggregate stops one IPv6 /48 from filling it; filling it now needs a botnet of more than 50 000 IPv4 addresses or /48s. New keys are then refused (never evict) and cap pruning backs off 1 s. Measured before the fix: one /48 filled the cap in 0.05 s CPU and an honest visitor was refused 360 s; at the cap every new key scanned all buckets (17.7 ms, ~56 req/s saturated the loop). After, default settings: 60 000 /64s from one /48 gave 40 allowed, `len(rate)` 41, a fresh IPv4 visitor still allowed; with 50 000 IPv4 keys filling the cap, the first new key 11.7 ms (the one cap prune), the other 199 new keys 0.007 ms each on average (0.065 ms mean over all 200).
 - **Starlette deprecation warning.** Starlette warns that `httpx` with `TestClient` is deprecated in favour of `httpx2`. That package is not approved (`SPEC.md` §9), so we keep `httpx`. Ask the user before switching.
 - **`db-test` keeps running after `docker compose run`.** Stop it with `make test-down` or `docker compose --profile test down`. Its data is in tmpfs, so a restart gives a fresh database.
 - **Init script runs only on an empty data directory.** If `db/init/01-init.sh` changes, reset the dev database with `docker compose down -v`, which deletes the dev data.
@@ -169,7 +153,7 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 ## 6. Next Steps
 
 1. **Phase 5: hardening, limits and the escape suite** (`PLAN.md` P5), split into three independent branches, each from the latest local `main`:
-   1. `feature/http-hardening` (**current, tests written, see §4**): rate limiting (P5 step 1), body size limit before parsing (step 2), log hygiene (step 5).
+   1. `feature/http-hardening` (**implemented, awaiting review, see §2 and §4**): rate limiting (P5 step 1), body size limit before parsing (step 2), log hygiene (step 5).
    2. Database hardening (later branch):
       - limiting PostgreSQL log growth from large error messages (see §5): **this blocks the public demo**;
       - PostgreSQL's own log also holds SQL text: the default `log_min_error_statement = error` writes each failing statement. Turn it off (or raise it) for the sandbox database, together with the log-growth fix;
@@ -229,6 +213,13 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
   - **Concurrency limit (`MAX_CONCURRENT_INTROSPECTIONS`, default 3, >= 1):** one `asyncio.Semaphore` per app (`app.state.introspection_permits`, dependency `get_introspection_permits`), no module state. Reason: every read holds an admin pool connection (max 10) for up to 1 s on a locked sandbox; parallel `GET /schema` on a sandbox locked by a ~100 s run could fill the pool and stall `/execute`, `/reset` and session creation. `load_schema` takes the permit itself, so no caller can forget it. `wait=False` (`GET /schema`): raises `SchemaBusy` at once if `permits.locked()`, without touching the pool (race-free: nothing awaits between the check and `async with permits`). `wait=True` (post-commit refresh in `run_sql`, and `reset_sandbox`): they already hold the sandbox's run slot and their result matters. `run_sql` and `reset_sandbox` take an `introspection_permits` argument; the test `Sandbox` helper carries one.
   - **`/reset` fallback:** if `load_schema` raises `SchemaBusy` after the reset, `reset_sandbox` returns `SchemaTree(tables=[])` and logs a warning (no session ID). The sandbox really is empty, and a 503 would suggest the reset failed. The route does not document 503.
   - **Monkeypatching:** the API and executor call `introspection.load_schema` through the module attribute; a `from … import` would break the tests' monkeypatch.
+- **HTTP hardening (Phase 5 part 1):**
+  - Limiter: token bucket per (rate key, bucket); refused hits take nothing; `PRUNE_INTERVAL_SECONDS = 300` drops full buckets. `MAX_BUCKETS` (50 000) is read at each hit; at the cap it prunes at once, then refuses new keys, never evicts. After a cap prune that leaves the limiter full, `CAP_PRUNE_BACKOFF_SECONDS = 1.0` must pass before the next cap prune; meanwhile new keys are refused in O(1) (the 300 s regular prune is unchanged).
+  - API: `RateLimiter.hit(key, bucket, *, aggregate=None)`; `aggregate_key(ip)` gives the /48 for IPv6, None for IPv4 (also mapped) and non-IP keys. The aggregate bucket has `IPV6_48_CAPACITY_FACTOR = 4` times the rule capacity over the same period. All or nothing: allowed only if every bucket has a token, then each loses one; a refusal takes no token and creates no bucket; the wait is the longest. Each bucket keeps its own capacity and refill rate; aggregate buckets count toward `MAX_BUCKETS`. The keyword keeps single-key calls unchanged.
+  - `client_ip` trusts `X-Forwarded-For` only from a peer in `TRUSTED_PROXIES`: all header lines joined in order, rightmost untrusted entry, IPv4-mapped compared as IPv4, an unreadable entry stops the walk (falls back to the peer), a non-IP peer is used as is, no peer gives `"unknown"`. `rate_key`: IPv4 per address, IPv6 per /64. The proxy must send bare IPs in `X-Forwarded-For` (no port, no brackets), else the entry is unreadable and every visitor falls back to the proxy's bucket.
+  - `RateLimitedRoute` (APIRoute subclass) checks the limit before body parsing and session lookup, only for endpoints marked `@rate_limited("create_session")` / `@rate_limited("execute")`, looked up per request (replaces the name-keyed `RATE_LIMITED_ROUTES`) (a `Depends` would run after body parsing). `Retry-After = max(1, ceil(wait))`.
+  - `BodyLimit` is pure ASGI, added last (outermost), so 413 wins over 429. Over `Content-Length`: 413 without reading. Otherwise bytes are counted in a wrapped `receive` and Starlette's `HTTPException(413)` is raised (a custom exception becomes a 400 in FastAPI's body parser).
+  - Logging: `configure_logging()` in `create_app` sets the `app` logger to INFO with one stderr handler (propagation kept) and disables `uvicorn.access`. Run line: `run finished outcome=<committed|rolled_back|rejected|empty> duration_ms=<n>` at the end of `executor.run_sql` (rejected = refused by validation before the database). Never SQL, IP or session ID (the ID is a credential). A run that raises (e.g. session not found) logs no run line.
 - **Type safety:** TypeScript types are generated from FastAPI's OpenAPI schema with `openapi-typescript` and never written by hand.
 - **Sessions in code:**
   - the `Session` dataclass is loaded with psycopg's `class_row`;
@@ -245,6 +236,6 @@ SandboxQL is a browser-based PostgreSQL playground for a software-engineering po
 - **Config:** a frozen Pydantic `Settings.from_env()`; `pydantic-settings` is not used. The admin pool runs in autocommit mode; multi-step operations use `conn.transaction()`.
 - **Python environment:** the venv lives in `/opt/venv` inside the image, so bind-mounting `./backend` does not hide it.
 - **Frontend:** hand-scaffolded, without the Vite template, which would bring in ESLint. Quality checks are `tsc --noEmit` in strict mode and `vite build`.
-- **Public demo:** runs as a single uvicorn worker with in-memory rate limiting. Client IPs are never stored or logged.
+- **Public demo:** runs as a single uvicorn worker with in-memory rate limiting. Client IPs are never stored or logged (in-memory buckets only).
 - **Dependencies:** only those listed in `SPEC.md` §9. Anything new needs explicit approval.
 - **Git:** follow `CLAUDE.md`. Use feature branches, `type(scope): description` commit messages, and `--no-ff` merges into local `main`. **Never push without explicit permission.**

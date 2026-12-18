@@ -84,7 +84,7 @@ Base path: `/api`. All bodies are JSON. The TypeScript types are **generated** f
 | `POST` | `/api/sessions/{id}/execute` | `ExecuteRequest` | `ExecuteResponse` | Rate-limited. Extends the TTL. |
 | `GET` | `/api/sessions/{id}/schema` | – | `SchemaTree` | Read-only introspection. 503 `schema_busy` (with `Retry-After`) if an open run holds a lock on the definitions |
 
-Error responses for the HTTP layer itself (not SQL errors) use one shape: `ApiError { code: string; message: string }`. Status codes: `404` (session not found), `413` (SQL too large), `422` (invalid body), `429` (rate limited, with a `Retry-After` header), `503` (`capacity_reached`: sandbox capacity reached; `schema_busy`: schema definitions locked by an open run, with a `Retry-After` header).
+Error responses for the HTTP layer itself (not SQL errors) use one shape: `ApiError { code: string; message: string }`. Status codes: `404` (session not found), `413` (`payload_too_large`: SQL over the length limit, or request body over `MAX_BODY_BYTES`, refused before parsing), `422` (invalid body), `429` (rate limited, with a `Retry-After` header), `503` (`capacity_reached`: sandbox capacity reached; `schema_busy`: schema definitions locked by an open run, with a `Retry-After` header).
 
 **SQL errors are not HTTP errors.** A failing user statement returns `200` with `ExecuteResponse.error` set.
 
@@ -303,12 +303,14 @@ Each of these **must fail safely** (correct error category, no side effects, no 
 | Max active sessions | 300 (new ones get 503 after that) |
 | Concurrent runs | 8 |
 | Concurrent schema reads (`MAX_CONCURRENT_INTROSPECTIONS`) | 3 (`GET /schema` answers 503 `schema_busy` at once when all are in use) |
-| Rate limit: create session | 10 / hour / IP |
-| Rate limit: execute | 30 / minute / IP |
+| Rate limit: create session (`RATE_LIMIT_CREATE_PER_HOUR`) | 10 / hour / client |
+| Rate limit: execute (`RATE_LIMIT_EXECUTE_PER_MINUTE`) | 30 / minute / client |
+| Max request body (`MAX_BODY_BYTES`) | 256 KiB on all routes; must be at least `12 * MAX_SQL_CHARS + 64` (startup fails otherwise) |
+| Trusted proxies (`TRUSTED_PROXIES`) | none. Comma-separated addresses or networks; `X-Forwarded-For` is read only from a peer in this list. The proxy must send bare IP addresses in `X-Forwarded-For` (no port, no brackets); otherwise every visitor falls back to the proxy's bucket. `0.0.0.0/0` and `::/0` are refused |
 | Reaper interval | 60 s |
 | Database error text (`message`, `detail`, `hint`) | 1 000 chars each. Fixed constant (`MAX_ERROR_TEXT_CHARS`), **not** configurable. Table, column and constraint names are never cut. Validator messages are not cut. |
 
-Rate-limit state lives in memory, so the demo runs as **one** uvicorn worker. Client IPs are used only in memory for rate limiting; they are **never stored**.
+A "client" is an IPv4 address or an IPv6 /64 (IPv4-mapped IPv6 counts as IPv4). An IPv6 client is also limited per /48, an aggregate bucket with 4x the capacity of the rule over the same period; a request is allowed only if both buckets have a token. Rate-limit state lives in memory, so the demo runs as **one** uvicorn worker. Client IPs are used only in memory for rate limiting; they are **never stored**.
 
 ## 8. Quality requirements
 
@@ -340,6 +342,7 @@ Rate-limit state lives in memory, so the demo runs as **one** uvicorn worker. Cl
 - **Catalog visibility.** A sandbox role can read `pg_catalog`, so it can see the *names* of other sessions' schemas and tables. It cannot read their data or change them. A database per session would fix this, but it was rejected as too heavy (§2).
 - **No true disk quota in PostgreSQL.** Storage is limited by the per-statement timeout, the per-statement and pre-commit size checks and the session cap, not by the database itself. `temp_file_limit` only covers temporary files.
 - **In-memory rate limiting.** State is lost on restart and does not work across replicas. That is acceptable for a single-instance demo.
+- **Rate-limit bucket cap.** The limiter holds at most `MAX_BUCKETS` = 50 000 buckets (`ratelimit.py`); the cap is a fallback. The per-/48 aggregate stops a single IPv6 /48 (65 536 /64s) from filling it, so filling it needs more than 50 000 separate IPv4 addresses or /48s (a botnet). New keys are then refused (429) without evicting anyone, since eviction would hand the attacker fresh tokens. Cap pruning backs off for 1 s, so a full limiter costs O(1) per request.
 
 ## 11. Definition of done (project level)
 
