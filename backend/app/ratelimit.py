@@ -14,6 +14,10 @@ PRUNE_INTERVAL_SECONDS = 300.0
 # Bounds memory. At the cap new clients are refused: evicting a half-empty bucket instead would
 # hand its client fresh tokens (SPEC.md §10). Read at each hit, so tests can lower it.
 MAX_BUCKETS = 50_000
+# After a cap prune that frees nothing, the next one waits this long: a pass over every bucket
+# for each new key would let a flood of new keys stall the event loop. Meanwhile new keys are
+# refused in O(1).
+CAP_PRUNE_BACKOFF_SECONDS = 1.0
 # An IPv6 /48 (65 536 /64s, free to get) shares one bucket with this many times the capacity of
 # a single client, so one person cannot open a fresh /64 bucket per request.
 IPV6_48_CAPACITY_FACTOR = 4
@@ -53,6 +57,7 @@ class RateLimiter:
         self._clock = clock
         self._buckets: dict[tuple[str, str], _Bucket] = {}
         self._next_prune = clock() + PRUNE_INTERVAL_SECONDS
+        self._next_cap_prune = float("-inf")
 
     def __len__(self) -> int:
         return len(self._buckets)
@@ -87,7 +92,8 @@ class RateLimiter:
         return 0.0
 
     def _has_room(self, pairs: Collection[tuple[str, str]], now: float) -> bool:
-        """Whether the buckets this hit needs fit under MAX_BUCKETS, pruning at once if not."""
+        """Whether the buckets this hit needs fit under MAX_BUCKETS. If not, prune at once,
+        unless a cap prune just found nothing to free."""
 
         def fits() -> bool:
             missing = sum(pair not in self._buckets for pair in pairs)
@@ -95,8 +101,13 @@ class RateLimiter:
 
         if fits():
             return True
+        if now < self._next_cap_prune:
+            return False
         self._prune(now)
-        return fits()
+        if fits():
+            return True
+        self._next_cap_prune = now + CAP_PRUNE_BACKOFF_SECONDS
+        return False
 
     def _prune(self, now: float) -> None:
         self._next_prune = now + PRUNE_INTERVAL_SECONDS
