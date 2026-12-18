@@ -49,6 +49,8 @@ class Settings(BaseModel):
     schema_quota_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
     max_tables: int = Field(default=50, gt=0)
     max_concurrent_runs: int = Field(default=8, gt=0)
+    # Schema reads at once; each holds an admin pool connection, for up to 1 s if a table is locked.
+    max_concurrent_introspections: int = Field(default=3, gt=0)
 
     @model_validator(mode="after")
     def _idle_ttl_within_lifetime(self) -> Self:

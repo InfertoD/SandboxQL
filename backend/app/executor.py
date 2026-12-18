@@ -94,7 +94,12 @@ class QuotaExceeded(Exception):
 
 
 async def run_sql(
-    pool: AdminPool, settings: Settings, limiter: RunLimiter, session_id: UUID, sql_text: str
+    pool: AdminPool,
+    settings: Settings,
+    limiter: RunLimiter,
+    session_id: UUID,
+    sql_text: str,
+    introspection_permits: asyncio.Semaphore,
 ) -> ExecuteResponse:
     """Validate and run `sql_text`. SQL failures are returned in the response, never raised."""
     started = perf_counter()
@@ -120,7 +125,9 @@ async def run_sql(
                 # Still holding the sandbox, so its next run cannot change or lock the tables
                 # before the tree is read.
                 if error is None and any(s.changes_schema for s in statements):
-                    schema_tree = await _load_schema(pool, settings, session_id)
+                    schema_tree = await _load_schema(
+                        pool, settings, session_id, introspection_permits
+                    )
                     schema_stale = schema_tree is None
 
     return ExecuteResponse(
@@ -134,7 +141,11 @@ async def run_sql(
 
 
 async def reset_sandbox(
-    pool: AdminPool, settings: Settings, limiter: RunLimiter, session_id: UUID
+    pool: AdminPool,
+    settings: Settings,
+    limiter: RunLimiter,
+    session_id: UUID,
+    introspection_permits: asyncio.Semaphore,
 ) -> SchemaTree:
     """Empty the sandbox and return its tree. Its active run is stopped, since DROP SCHEMA would
     wait for the run's locks; queued runs continue afterwards, in the empty sandbox."""
@@ -144,16 +155,22 @@ async def reset_sandbox(
 
     async with limiter.reset(session_id, stop_active_run):
         await sessions.reset_session(pool, session_id, settings)
-        # Read before queued runs continue, so the tree is the one the reset left.
-        return await introspection.load_schema(pool, settings, session_id)
+        # Read before queued runs continue, so the tree is the one the reset left. Waits for a
+        # permit: the reset holds the sandbox, and the client needs its tree.
+        return await introspection.load_schema(
+            pool, settings, session_id, introspection_permits, wait=True
+        )
 
 
-async def _load_schema(pool: AdminPool, settings: Settings, session_id: UUID) -> SchemaTree | None:
+async def _load_schema(
+    pool: AdminPool, settings: Settings, session_id: UUID, permits: asyncio.Semaphore
+) -> SchemaTree | None:
     """The tree after a committed run, or None if it cannot be read. The run itself succeeded, so
     a failure here must not turn into an error the client would answer by running it again.
-    Called through the module, so tests can make it fail."""
+    Waits for a permit: the run holds the sandbox, and its tree matters. Called through the
+    module, so tests can make it fail."""
     try:
-        return await introspection.load_schema(pool, settings, session_id)
+        return await introspection.load_schema(pool, settings, session_id, permits, wait=True)
     except Exception:
         logger.exception("could not load the schema tree after a committed run")  # no session ID
         return None

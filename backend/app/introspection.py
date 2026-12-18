@@ -12,8 +12,11 @@ Runs on the admin pool, read-only, and only ever reads catalogs: no user SQL. Fo
   partial tree.
 - The deparse functions read the latest catalog state, not the query's snapshot, so a table
   dropped during the read can raise "cache lookup failed". The whole read is retried once.
+- At most `max_concurrent_introspections` reads run at once (`permits`, one semaphore per app), so
+  reads waiting on locked tables cannot fill the admin pool and stall everyone else.
 """
 
+import asyncio
 from collections import defaultdict
 from typing import LiteralString
 from uuid import UUID
@@ -103,14 +106,29 @@ class SchemaBusy(Exception):
     right now. Retrying shortly is safe."""
 
 
-async def load_schema(pool: AdminPool, settings: Settings, session_id: UUID) -> SchemaTree:
-    """The sandbox's committed tables and views. Raises SessionNotFound if its schema does not
-    exist, and SchemaBusy if a lock held by another transaction does not clear within 1 s."""
-    try:
-        async with pool.connection() as conn:
-            return await _read_with_retry(conn, schema_name(settings, session_id))
-    except errors.LockNotAvailable:
-        raise SchemaBusy from None
+async def load_schema(
+    pool: AdminPool,
+    settings: Settings,
+    session_id: UUID,
+    permits: asyncio.Semaphore,
+    *,
+    wait: bool,
+) -> SchemaTree:
+    """The sandbox's committed tables and views.
+
+    Takes one of the app's `permits` first. With `wait=False`, raises SchemaBusy at once if none is
+    free, without touching the pool. Also raises SchemaBusy if a lock held by another transaction
+    does not clear within 1 s, and SessionNotFound if the schema does not exist.
+    """
+    if not wait and permits.locked():
+        raise SchemaBusy
+    # Nothing awaits between the check and taking the permit, so no other task can take it first.
+    async with permits:
+        try:
+            async with pool.connection() as conn:
+                return await _read_with_retry(conn, schema_name(settings, session_id))
+        except errors.LockNotAvailable:
+            raise SchemaBusy from None
 
 
 async def _read_with_retry(conn: AsyncConnection[TupleRow], schema: str) -> SchemaTree:
